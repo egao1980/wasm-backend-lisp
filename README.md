@@ -2,7 +2,23 @@
 
 A WebAssembly interpreter written in Common Lisp, the first engine for [wasm-protocol](https://github.com/egao1980/wasm-protocol). Part of [cl-stack](https://github.com/egao1980/cl-stack).
 
-**Status: nothing works yet.** This is the first commit; the plan is in [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946). Claude does most of the typing here, I steer.
+**Status: alpha, 0.1.0.** WebAssembly 2.0 without SIMD runs: the whole wg-2.0 spec suite passes (90 files; assert_return 21453 of 21453, assert_trap 2388 of 2388, assert_exhaustion 15 of 15, assert_unlinkable 83 of 83). The debugger ([#2](https://github.com/egao1980/wasm-backend-lisp/issues/2)) and saving as `.wasm` ([#3](https://github.com/egao1980/wasm-backend-lisp/issues/3)) come next; plan in [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946). Claude does most of the typing here, I steer.
+
+```lisp
+(defvar *e* (make-instance 'wasm-backend-lisp:lisp-engine :max-depth 100000))  ; :fuel too
+(defvar *i* (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (func $fac (export \"fac\") (param i64) (result i64)
+    (if (result i64) (i64.eqz (local.get 0)) (then (i64.const 1))
+      (else (i64.mul (local.get 0) (call $fac (i64.sub (local.get 0) (i64.const 1))))))))")))
+(stack-wasm:invoke *i* "fac" '(20))             ; => (2432902008176640000)
+(stack-wasm:invoke *i* "fac" '(20) :fuel 10)    ; signals the protocol's fuel condition
+```
+
+- The whole engine API is [wasm-protocol](https://github.com/egao1980/wasm-protocol)'s engine protocol; this package exports only `lisp-engine`.
+- Own frame stack: wasm calls and blocks never recurse on the Lisp stack, so deep recursion ends in the protocol's exhaustion trap, never a Lisp stack overflow. Calls go through the function's cell.
+- Traps are signalled where they happen, with the wasm stack still in place.
+- Floats are computed on bit patterns and exact rationals, no host float arithmetic: results are bit-exact on SBCL, CCL, ECL and ABCL, NaN payloads included.
+- Not fast: on SBCL a recursive `fac(20)` takes about 8 µs, a 10⁶-iteration loop about 0.2 s.
 
 Why an interpreter in Lisp when fast runtimes exist: I want a trap to stop with the wasm stack still live, so the code can be fixed and the call carried on, the way a Lisp image does it. It keeps its own frame stack, so frames, locals and stepping are plain data, a session can be saved as a standard `.wasm` file, and GC objects are Lisp objects. It will be slow next to a JIT.
 

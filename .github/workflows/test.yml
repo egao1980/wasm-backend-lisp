@@ -1,0 +1,36 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    uses: egao1980/cl-repository/.github/workflows/test-system.yml@main
+
+  test-ecl:
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: ecl
+
+  test-ccl:
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: ccl-bin
+
+  test-abcl:
+    uses: egao1980/cl-repository/.github/workflows/test-system-impl.yml@main
+    permissions:
+      contents: read
+      packages: read
+    with:
+      lisp: abcl-bin

@@ -1,0 +1,245 @@
+(in-package #:wasm-backend-lisp/tests)
+
+;;; Slice 4b: numbers on every Lisp. Float values are bit patterns: NaN payloads
+;;; and -0.0 pass through calls, locals, globals, memory, tables and host
+;;; functions unchanged; arithmetic is IEEE 754 round-to-nearest-even with the
+;;; locked NaN rule (the first NaN operand, quieted; else the positive canonical
+;;; NaN); no host float trap escapes. Integers wrap. Memory is little-endian.
+
+(defparameter *bits-wat*
+  "(module
+     (import `h` `id32` (func $hid32 (param f32) (result f32)))
+     (import `h` `id64` (func $hid64 (param f64) (result f64)))
+     (type $t32 (func (param f32) (result f32)))
+     (memory 1)
+     (global $g32 (mut f32) (f32.const 0))
+     (global $g64 (mut f64) (f64.const 0))
+     (table 1 funcref)
+     (elem (i32.const 0) $id32)
+     (func $id32 (export `id32`) (param f32) (result f32) (local.get 0))
+     (func (export `id64`) (param f64) (result f64) (local.get 0))
+     (func (export `local32`) (param f32) (result f32) (local f32)
+       (local.set 1 (local.get 0)) (local.get 1))
+     (func (export `local64`) (param f64) (result f64) (local f64)
+       (local.set 1 (local.get 0)) (local.get 1))
+     (func (export `global32`) (param f32) (result f32)
+       (global.set $g32 (local.get 0)) (global.get $g32))
+     (func (export `global64`) (param f64) (result f64)
+       (global.set $g64 (local.get 0)) (global.get $g64))
+     (func (export `memory32`) (param f32) (result f32)
+       (f32.store (i32.const 8) (local.get 0)) (f32.load (i32.const 8)))
+     (func (export `memory64`) (param f64) (result f64)
+       (f64.store (i32.const 8) (local.get 0)) (f64.load (i32.const 8)))
+     (func (export `select32`) (param f32) (result f32)
+       (select (local.get 0) (f32.const 1) (i32.const 1)))
+     (func (export `call32`) (param f32) (result f32) (call $id32 (local.get 0)))
+     (func (export `indirect32`) (param f32) (result f32)
+       (call_indirect (type $t32) (local.get 0) (i32.const 0)))
+     (func (export `host32`) (param f32) (result f32) (call $hid32 (local.get 0)))
+     (func (export `host64`) (param f64) (result f64) (call $hid64 (local.get 0)))
+     (func (export `const-nan`) (result f32) (f32.const nan:0x200001))
+     (func (export `const-neg-zero`) (result f64) (f64.const -0x0p+0))
+     (func (export `store-le`) (i32.store (i32.const 0) (i32.const 0x01020304))
+       (i64.store (i32.const 8) (i64.const 0x0102030405060708))
+       (f32.store (i32.const 16) (f32.const 1)))
+     (func (export `load16`) (param i32) (result i32) (i32.load16_u (local.get 0))))")
+
+(defparameter *f32-bits*
+  '(#x7FA00001 #xFFA00001 #x7FC00000 #xFFC12345 #x80000000 #x00000000
+    #x7F800000 #xFF800000 #x00000001 #x7F7FFFFF))
+
+(defparameter *f64-bits*
+  '(#x7FF0000000000001 #xFFF4000000000000 #x7FF8000000000000 #x8000000000000000
+    #x0000000000000001 #xFFF0000000000000 #x7FEFFFFFFFFFFFFF))
+
+(defun bits-instance ()
+  (inst *bits-wat*
+        :imports `(("h" . (("id32" . ,(host '(:f32) '(:f32) #'identity))
+                           ("id64" . ,(host '(:f64) '(:f64) #'identity)))))))
+
+(deftest float-bits-pass-through
+  (let ((i (bits-instance)))
+    (dolist (name '("id32" "local32" "global32" "memory32" "select32" "call32" "indirect32" "host32"))
+      (dolist (bits *f32-bits*)
+        (let ((result (value-or-condition (invoke i name (list (f32 bits))))))
+          (ok (values-equal (list (f32 bits)) result)
+              (format nil "~A #x~8,'0X: ~S" name bits result)))))
+    (dolist (name '("id64" "local64" "global64" "memory64" "host64"))
+      (dolist (bits *f64-bits*)
+        (let ((result (value-or-condition (invoke i name (list (f64 bits))))))
+          (ok (values-equal (list (f64 bits)) result)
+              (format nil "~A #x~16,'0X: ~S" name bits result)))))
+    (ok (values-equal (list (f32 #x7FA00001)) (invoke i "const-nan" '())) "a signalling NaN constant")
+    (ok (values-equal (list (f64 #x8000000000000000)) (invoke i "const-neg-zero" '())) "-0.0 constant")
+    (ok (values-equal (list (f64 #x8000000000000000)) (invoke i "id64" (list -0d0)))
+        "a host -0d0 argument stays negative")))
+
+(deftest memory-is-little-endian
+  (let* ((i (bits-instance))
+         (mem (instance-extern i :memory 0)))
+    (invoke i "store-le" '())
+    (ok (equalp (octets 4 3 2 1) (memory-read mem 0 4)) "i32.store")
+    (ok (equalp (octets 8 7 6 5 4 3 2 1) (memory-read mem 8 8)) "i64.store")
+    (ok (equalp (octets 0 0 #x80 #x3F) (memory-read mem 16 4)) "f32.store of 1.0")
+    (memory-write mem 100 (octets 1 2))
+    (ok (equal (list #x0201) (invoke i "load16" '(100))) "i32.load16_u")))
+
+;;; One exported function per operator: (op params results).
+
+(defparameter *op-types*
+  (append
+   (loop for k in '(:f32 :f64)
+         append (loop for op in '("add" "sub" "mul" "div" "min" "max" "copysign")
+                      collect (list (format nil "~(~A~).~A" k op) (list k k) (list k)))
+         append (loop for op in '("neg" "abs" "sqrt" "ceil" "floor" "trunc" "nearest")
+                      collect (list (format nil "~(~A~).~A" k op) (list k) (list k)))
+         append (loop for op in '("eq" "ne" "lt")
+                      collect (list (format nil "~(~A~).~A" k op) (list k k) '(:i32))))
+   (loop for op in '("add" "mul" "shl" "shr_s" "shr_u" "rotl" "div_u" "div_s" "rem_s" "rem_u"
+                     "lt_u" "lt_s")
+         collect (list (format nil "i32.~A" op) '(:i32 :i32) '(:i32)))
+   (loop for op in '("mul" "sub" "shr_u")
+         collect (list (format nil "i64.~A" op) '(:i64 :i64) '(:i64)))
+   '(("i32.clz" (:i32) (:i32)) ("i32.ctz" (:i32) (:i32)) ("i32.extend8_s" (:i32) (:i32))
+     ("i64.popcnt" (:i64) (:i64))
+     ("i32.wrap_i64" (:i64) (:i32)) ("i64.extend_i32_u" (:i32) (:i64))
+     ("i64.extend_i32_s" (:i32) (:i64))
+     ("f64.promote_f32" (:f32) (:f64)) ("f32.demote_f64" (:f64) (:f32))
+     ("f32.convert_i32_s" (:i32) (:f32)) ("f32.convert_i64_u" (:i64) (:f32))
+     ("f64.convert_i64_s" (:i64) (:f64))
+     ("i32.trunc_sat_f32_s" (:f32) (:i32)) ("i32.trunc_sat_f32_u" (:f32) (:i32))
+     ("i64.trunc_f64_s" (:f64) (:i64))
+     ("i32.reinterpret_f32" (:f32) (:i32)) ("f32.reinterpret_i32" (:i32) (:f32))
+     ("i64.reinterpret_f64" (:f64) (:i64)) ("f64.reinterpret_i64" (:i64) (:f64)))))
+
+(defun ops-wat ()
+  (with-output-to-string (s)
+    (format s "(module~%")
+    (dolist (row *op-types*)
+      (destructuring-bind (op params results) row
+        (format s "  (func (export ~S)~{ (param ~(~A~))~}~{ (result ~(~A~))~}~{ local.get ~D~} ~A)~%"
+                op params results (loop for k below (length params) collect k) op)))
+    (format s ")")))
+
+(defun ops-instance ()
+  "A fresh instance of the operator module."
+  (instantiate (engine) (read-wat (ops-wat))))
+
+(defun i32s (n) (wasm-signed n 32))
+(defun i64s (n) (wasm-signed n 64))
+
+(defparameter *op-cases*
+  ;; (op args expected): EXPECTED a wasm value, compared by WASM-VALUE-EQUAL
+  ;; (floats by bits), or :arithmetic-nan (an f64 arithmetic NaN).
+  (list
+   ;; NaN results: the first NaN operand, quieted; else the positive canonical NaN
+   (list "f32.add" (list (f32 #x7FA00001) (f32 #x3F800000)) (f32 #x7FE00001))
+   (list "f32.add" (list (f32 #x3F800000) (f32 #xFFC12345)) (f32 #xFFC12345))
+   (list "f32.mul" (list (f32 #x7FA00001) (f32 #xFFC12345)) (f32 #x7FE00001))
+   (list "f32.sub" (list (f32 #x7F800000) (f32 #x7F800000)) (f32 #x7FC00000))
+   (list "f32.mul" (list (f32 #x00000000) (f32 #x7F800000)) (f32 #x7FC00000))
+   (list "f32.div" (list (f32 #x00000000) (f32 #x80000000)) (f32 #x7FC00000))
+   (list "f32.sqrt" (list (f32 #xBF800000)) (f32 #x7FC00000))
+   (list "f32.sqrt" (list (f32 #x7FA00001)) (f32 #x7FE00001))
+   (list "f32.min" (list (f32 #x7FA00001) (f32 #x00000000)) (f32 #x7FE00001))
+   (list "f32.max" (list (f32 #x3F800000) (f32 #xFFA00001)) (f32 #xFFE00001))
+   (list "f32.nearest" (list (f32 #x7FA00001)) (f32 #x7FE00001))
+   (list "f64.add" (list (f64 #x7FF0000000000001) (f64 #x3FF0000000000000)) (f64 #x7FF8000000000001))
+   (list "f64.div" (list (f64 0) (f64 0)) (f64 #x7FF8000000000000))
+   ;; sign and payload operators are bitwise, never canonicalised
+   (list "f32.neg" (list (f32 #x7FA00001)) (f32 #xFFA00001))
+   (list "f32.abs" (list (f32 #xFFA00001)) (f32 #x7FA00001))
+   (list "f32.copysign" (list (f32 #x7FA00001) (f32 #x80000000)) (f32 #xFFA00001))
+   (list "f64.neg" (list (f64 #x7FF8000000000000)) (f64 #xFFF8000000000000))
+   (list "f64.abs" (list (f64 #x8000000000000000)) (f64 0))
+   ;; signed zeros
+   (list "f32.add" (list (f32 #x80000000) (f32 #x80000000)) (f32 #x80000000))
+   (list "f32.add" (list (f32 #x80000000) (f32 #x00000000)) (f32 #x00000000))
+   (list "f32.sub" (list (f32 #x80000000) (f32 #x00000000)) (f32 #x80000000))
+   (list "f64.mul" (list (f64 #xBFF0000000000000) (f64 0)) (f64 #x8000000000000000))
+   (list "f32.sqrt" (list (f32 #x80000000)) (f32 #x80000000))
+   (list "f32.min" (list (f32 #x00000000) (f32 #x80000000)) (f32 #x80000000))
+   (list "f32.max" (list (f32 #x80000000) (f32 #x00000000)) (f32 #x00000000))
+   (list "f32.nearest" (list (f32 #xBF000000)) (f32 #x80000000))
+   (list "f32.ceil" (list (f32 #xBF000000)) (f32 #x80000000))
+   (list "f32.trunc" (list (f32 #xBF666666)) (f32 #x80000000))
+   (list "f32.floor" (list (f32 #x80000000)) (f32 #x80000000))
+   (list "f32.eq" (list (f32 #x00000000) (f32 #x80000000)) 1)
+   ;; rounding to nearest, ties to even, in the operator's own precision
+   (list "f32.add" (list (f32 #x4B800000) (f32 #x3F800000)) (f32 #x4B800000))
+   (list "f32.add" (list (f32 #x3F800000) (f32 #x33800000)) (f32 #x3F800000))
+   (list "f32.add" (list (f32 #x3F800001) (f32 #x33800000)) (f32 #x3F800002))
+   (list "f32.div" (list (f32 #x3F800000) (f32 #x40400000)) (f32 #x3EAAAAAB))
+   (list "f32.nearest" (list (f32 #x40200000)) (f32 #x40000000))
+   (list "f64.add" (list (f64 #x3FF0000000000000) (f64 #x3CA0000000000000)) (f64 #x3FF0000000000000))
+   (list "f64.div" (list (f64 #x3FF0000000000000) (f64 #x4008000000000000)) (f64 #x3FD5555555555555))
+   (list "f64.sqrt" (list (f64 #x4000000000000000)) (f64 #x3FF6A09E667F3BCD))
+   (list "f64.nearest" (list (f64 #xC004000000000000)) (f64 #xC000000000000000))
+   ;; overflow, division by zero, underflow: no host trap
+   (list "f32.mul" (list (f32 #x7F7FFFFF) (f32 #x41200000)) (f32 #x7F800000))
+   (list "f32.div" (list (f32 #x3F800000) (f32 #x00000000)) (f32 #x7F800000))
+   (list "f32.div" (list (f32 #xBF800000) (f32 #x00000000)) (f32 #xFF800000))
+   (list "f32.div" (list (f32 #x3F800000) (f32 #x80000000)) (f32 #xFF800000))
+   (list "f64.mul" (list (f64 #x7FEFFFFFFFFFFFFF) (f64 #x4024000000000000)) (f64 #x7FF0000000000000))
+   (list "f32.mul" (list (f32 #x0DA24260) (f32 #x0DA24260)) (f32 #x00000000))
+   (list "f32.div" (list (f32 #x00800000) (f32 #x40000000)) (f32 #x00400000))
+   (list "f32.mul" (list (f32 #x00000001) (f32 #x3F000000)) (f32 #x00000000))
+   (list "f32.lt" (list (f32 #x7FC00000) (f32 #x3F800000)) 0)
+   (list "f32.ne" (list (f32 #x7FC00000) (f32 #x7FC00000)) 1)
+   ;; conversions
+   (list "f64.promote_f32" (list (f32 #x7FC00000)) (f64 #x7FF8000000000000))
+   (list "f64.promote_f32" (list (f32 #x7FA00001)) :arithmetic-nan)
+   (list "f64.promote_f32" (list (f32 #x80000000)) (f64 #x8000000000000000))
+   (list "f32.demote_f64" (list (f64 #x3FF0000010000000)) (f32 #x3F800000))
+   (list "f32.demote_f64" (list (f64 #x47EFFFFFF0000000)) (f32 #x7F800000))
+   (list "f32.convert_i32_s" (list 16777217) (f32 #x4B800000))
+   (list "f32.convert_i32_s" (list 16777219) (f32 #x4B800002))
+   (list "f32.convert_i64_u" (list (i64s -1)) (f32 #x5F800000))
+   (list "f64.convert_i64_s" (list #x7FFFFFFFFFFFFFFF) (f64 #x43E0000000000000))
+   (list "i32.trunc_sat_f32_s" (list (f32 #x7FC00000)) 0)
+   (list "i32.trunc_sat_f32_s" (list (f32 #x4F32D05E)) #x7FFFFFFF)
+   (list "i32.trunc_sat_f32_u" (list (f32 #xBF800000)) 0)
+   (list "i64.trunc_f64_s" (list (f64 #xC3E0000000000000)) (- (expt 2 63)))
+   (list "i32.reinterpret_f32" (list (f32 #x7FA00001)) #x7FA00001)
+   (list "i32.reinterpret_f32" (list (f32 #xFFA00001)) (i32s #xFFA00001))
+   (list "f32.reinterpret_i32" (list (i32s #xFFA00001)) (f32 #xFFA00001))
+   (list "i64.reinterpret_f64" (list (f64 #xFFF4000000000000)) (i64s #xFFF4000000000000))
+   (list "f64.reinterpret_i64" (list (i64s #x7FF0000000000001)) (f64 #x7FF0000000000001))
+   ;; integers wrap; shifts take their count modulo the width
+   (list "i32.add" (list #x7FFFFFFF 1) (- (expt 2 31)))
+   (list "i32.mul" (list #x10000 #x10000) 0)
+   (list "i32.mul" (list #x7FFFFFFF #x7FFFFFFF) 1)
+   (list "i32.shl" (list 1 33) 2)
+   (list "i32.shr_s" (list -8 1) -4)
+   (list "i32.shr_u" (list -8 1) #x7FFFFFFC)
+   (list "i32.rotl" (list (i32s #x80000001) 1) 3)
+   (list "i32.div_u" (list -1 2) #x7FFFFFFF)
+   (list "i32.div_s" (list -7 2) -3)
+   (list "i32.rem_s" (list -7 2) -1)
+   (list "i32.rem_s" (list (i32s #x80000000) -1) 0)
+   (list "i32.rem_u" (list -1 10) 5)
+   (list "i32.lt_u" (list -1 1) 0)
+   (list "i32.lt_s" (list -1 1) 1)
+   (list "i64.mul" (list #x100000000 #x100000000) 0)
+   (list "i64.sub" (list 0 1) -1)
+   (list "i64.shr_u" (list -1 1) #x7FFFFFFFFFFFFFFF)
+   (list "i32.wrap_i64" (list #x100000005) 5)
+   (list "i64.extend_i32_u" (list -1) #xFFFFFFFF)
+   (list "i64.extend_i32_s" (list -1) -1)
+   (list "i32.extend8_s" (list 255) -1)
+   (list "i32.clz" (list 0) 32)
+   (list "i32.ctz" (list 0) 32)
+   (list "i64.popcnt" (list -1) 64)))
+
+(defun check-op (op args expected)
+  (let ((result (value-or-condition (invoke (ops-instance) op args))))
+    (ok (if (eq expected :arithmetic-nan)
+            (and (consp result) (wasm-float-p (first result))
+                 (eq :f64 (wasm-float-kind (first result)))
+                 (wasm-float-arithmetic-nan-p (first result)))
+            (values-equal (list expected) result))
+        (format nil "~A ~S: expected ~S, got ~S" op args expected result))))
+
+(deftest-parametrize numeric-operators
+    ((op args expected) :rows *op-cases*)
+  (check-op op args expected))

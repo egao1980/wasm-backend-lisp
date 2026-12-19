@@ -271,7 +271,7 @@
       nil)))
 
 (defop :data.drop (run frame node)
-  (setf (svref (instance-datas (act-instance frame)) (idx-n (arg node))) (make-octets 0))
+  (drop-segment (act-instance frame) :data (idx-n (arg node)))
   nil)
 
 ;;; Tables
@@ -338,7 +338,7 @@
       nil)))
 
 (defop :elem.drop (run frame node)
-  (setf (svref (instance-elems (act-instance frame)) (idx-n (arg node))) #())
+  (drop-segment (act-instance frame) :elem (idx-n (arg node)))
   nil)
 
 ;;; Numeric

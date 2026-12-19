@@ -8,3 +8,4 @@ cl-repo.lock
 .DS_Store
 .team-solve/*
 !.team-solve/task.md
+tests/out/

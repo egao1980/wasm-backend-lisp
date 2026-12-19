@@ -91,14 +91,14 @@
           do (case (elem-mode segment)
                (:active
                 (init-table instance segment n)
-                (setf (svref (instance-elems instance) n) #()))
+                (drop-segment instance :elem n))
                (:declarative
-                (setf (svref (instance-elems instance) n) #()))))
+                (drop-segment instance :elem n))))
     (loop for segment in datas
           for n from 0
           when (eq (data-mode segment) :active)
             do (init-memory instance segment n)
-               (setf (svref (instance-datas instance) n) (make-octets 0)))
+               (drop-segment instance :data n))
     (let ((start (module-start module)))
       (when start
         (call-function (aref (instance-funcs instance) (idx-n (start-func start))) '())))

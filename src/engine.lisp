@@ -12,8 +12,8 @@ WebAssembly 2.0 without SIMD, with its own frame stack and a live debugger
 are atomic references to lists (atomic-protocol): other threads read them."))
 
 (defmethod engine-capabilities ((engine lisp-engine))
-  "Fuel and the debugger; snapshots come with #3."
-  (list :fuel :live-frames :step :interrupt :redefine))
+  "Fuel, the debugger (#2) and snapshots (#3)."
+  (list :fuel :live-frames :step :interrupt :redefine :snapshot))
 
 (defmethod engine-calls ((engine lisp-engine))
   (atomic-protocol:atomic-reference-value (engine-call-list engine)))

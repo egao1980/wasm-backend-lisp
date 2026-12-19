@@ -29,9 +29,40 @@
    (types :initform #() :accessor instance-types)
    (elems :initform #() :accessor instance-elems)
    (datas :initform #() :accessor instance-datas)
+   (elem-drops :initform 0 :type unsigned-byte :accessor instance-elem-drops)
+   (data-drops :initform 0 :type unsigned-byte :accessor instance-data-drops)
    (exports :initform '() :accessor instance-export-list))
   (:documentation "An instance of the interpreter. Index spaces are adjustable
-vectors (imports first); ELEMS and DATAS the segments' contents (empty when dropped)."))
+vectors (imports first); ELEMS and DATAS the segments' contents (empty when dropped,
+an empty passive segment too); ELEM-DROPS and DATA-DROPS bitmasks, bit N set when
+segment N is dropped. Only DROP-SEGMENT sets a bit, only UNDROP-SEGMENT clears one."))
+
+(defun drop-segment (instance kind n)
+  "Drop segment N of KIND (:elem or :data) of INSTANCE: its contents emptied, its
+bit set. Dropping a dropped segment changes nothing."
+  (ecase kind
+    (:elem (setf (svref (instance-elems instance) n) #()
+                 (instance-elem-drops instance) (dpb 1 (byte 1 n) (instance-elem-drops instance))))
+    (:data (setf (svref (instance-datas instance) n) (make-octets 0)
+                 (instance-data-drops instance) (dpb 1 (byte 1 n) (instance-data-drops instance)))))
+  nil)
+
+(defun undrop-segment (instance kind n)
+  "Mark segment N of KIND of INSTANCE not dropped (its contents were just set)."
+  (ecase kind
+    (:elem (setf (instance-elem-drops instance) (dpb 0 (byte 1 n) (instance-elem-drops instance))))
+    (:data (setf (instance-data-drops instance) (dpb 0 (byte 1 n) (instance-data-drops instance)))))
+  nil)
+
+(defmethod segment-dropped-p ((instance lisp-instance) kind index)
+  "True when segment INDEX of KIND (:data or :elem) is dropped: data.drop or
+elem.drop ran, an active segment was applied (instantiation or redefine-fields),
+or it is a declarative element segment. Passive segments, empty ones too, are not."
+  (check-type kind (member :data :elem))
+  (check-type index (integer 0))
+  (logbitp index (if (eq kind :data)
+                     (instance-data-drops instance)
+                     (instance-elem-drops instance))))
 
 (defun index-space (instance kind)
   (case kind

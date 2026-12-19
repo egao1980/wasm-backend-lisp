@@ -7,11 +7,11 @@
 
 (deftest debug-capabilities
   (let ((e (engine)))
-    (ok (equal '(:fuel :live-frames :step :interrupt :redefine) (engine-capabilities e))
-        "fuel, live frames, stepping, interrupt and redefinition; snapshots are #3")
+    (ok (equal '(:fuel :live-frames :step :interrupt :redefine :snapshot) (engine-capabilities e))
+        "fuel, live frames, stepping, interrupt, redefinition and snapshots (#3)")
     (dolist (capability '(:fuel :live-frames :step :interrupt :redefine))
       (ok (engine-capability-p e capability) (format nil "~(~S~)" capability)))
-    (ng (engine-capability-p e :snapshot))
+    (ok (engine-capability-p e :snapshot))
     (ok (null (engine-calls e)) "no call running")
     (ok (null (engine-breakpoints e)) "no breakpoints")))
 

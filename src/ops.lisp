@@ -100,9 +100,10 @@ popped index, checked against USE."
         (trap 'wasm-uninitialized-element :element i))
       (multiple-value-bind (params results) (type-signature instance use)
         (multiple-value-bind (have-params have-results) (callee-signature callee)
-          (unless (and (same-val-types-p params have-params)
-                       (same-val-types-p results have-results))
-            (trap 'wasm-indirect-call-type-mismatch))))
+          (let ((home (and (typep callee 'lisp-function) (cell-instance callee))))
+            (unless (and (same-val-types-p params have-params instance home)
+                         (same-val-types-p results have-results instance home))
+              (trap 'wasm-indirect-call-type-mismatch)))))
       callee)))
 
 (defop :call_indirect (run frame node)
@@ -112,6 +113,29 @@ popped index, checked against USE."
 (defop :return_call_indirect (run frame node)
   (destructuring-bind (table-idx use) (instruction-args node)
     (tail-call-extern run frame (indirect-callee run frame table-idx use))))
+
+(defun ref-callee (run)
+  "The callee of call_ref / return_call_ref: the popped function reference."
+  (let ((callee (pop-value run)))
+    (when (eq callee :null)
+      (trap 'wasm-null-function-reference))
+    callee))
+
+(defop :call_ref (run frame node)
+  (call-extern run (ref-callee run)))
+
+(defop :return_call_ref (run frame node)
+  (tail-call-extern run frame (ref-callee run)))
+
+(defop :br_on_null (run frame node)
+  (when (eq :null (peek-value run))
+    (pop-value run)
+    (branch run frame (idx-n (arg node)))))
+
+(defop :br_on_non_null (run frame node)
+  (if (eq :null (peek-value run))
+      (progn (pop-value run) nil)
+      (branch run frame (idx-n (arg node)))))
 
 ;;; Parametric, variables, references
 
@@ -162,6 +186,12 @@ popped index, checked against USE."
 
 (defop :ref.is_null (run frame node)
   (push-value run (bool (eq :null (pop-value run))))
+  nil)
+
+(defop :ref.as_non_null (run frame node)
+  (when (eq :null (peek-value run))
+    (pop-value run)
+    (trap 'wasm-null-reference))
   nil)
 
 (defop :ref.func (run frame node)

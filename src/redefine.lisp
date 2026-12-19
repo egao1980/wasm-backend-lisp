@@ -45,15 +45,16 @@
                             (instance-memories instance)))))
 
 (defun redefine-table (instance new old module)
-  (let ((limits (table-limits new)))
+  (let* ((limits (table-limits new))
+         (init (if (table-init new) (eval-const instance (table-init new)) :null)))
     (if old
         (let ((table (aref (instance-tables instance) (old-index module old :table))))
           (setf (lisp-table-maximum table) (limits-max limits))
           (let ((delta (- (limits-min limits) (table-size table))))
             (when (plusp delta)
-              (grow-table table delta :null))))
+              (grow-table table delta init))))
         (vector-push-extend (make-instance 'lisp-table
-                                           :elements (make-array (limits-min limits) :initial-element :null)
+                                           :elements (make-array (limits-min limits) :initial-element init)
                                            :maximum (limits-max limits)
                                            :ref-type (table-ref-type new)
                                            :address-bits (address-bits limits))

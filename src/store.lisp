@@ -96,12 +96,28 @@ NIL is the empty type. An index wins over inline params, as in validation."
            (values (car entry) (cdr entry))))
         (t (values (mapcar #'cdr (type-use-params use)) (type-use-results use)))))
 
-(defun val-type-key (val-type)
-  (if (typep val-type 'num-type) (num-type-kind val-type) (ref-type-heap-type val-type)))
+(defun same-val-type-p (x y ix iy)
+  "X (of instance IX) and Y (of IY) are the same value type; type indices are
+compared structurally in their instances (NIL: compared by number)."
+  (if (typep x 'num-type)
+      (and (typep y 'num-type) (eq (num-type-kind x) (num-type-kind y)))
+      (and (typep y 'ref-type)
+           (eq (not (ref-type-nullable x)) (not (ref-type-nullable y)))
+           (let ((hx (ref-type-heap-type x))
+                 (hy (ref-type-heap-type y)))
+             (cond ((keywordp hx) (eq hx hy))
+                   ((keywordp hy) nil)
+                   ((or (null ix) (null iy)) (= (idx-n hx) (idx-n hy)))
+                   ((and (eq ix iy) (= (idx-n hx) (idx-n hy))) t)
+                   (t (let ((ex (svref (instance-types ix) (idx-n hx)))
+                            (ey (svref (instance-types iy) (idx-n hy))))
+                        (and (same-val-types-p (car ex) (car ey) ix iy)
+                             (same-val-types-p (cdr ex) (cdr ey) ix iy)))))))))
 
-(defun same-val-types-p (a b)
+(defun same-val-types-p (a b &optional ia ib)
+  "Lists A (of instance IA) and B (of IB) hold the same value types."
   (and (= (length a) (length b))
-       (every (lambda (x y) (eq (val-type-key x) (val-type-key y))) a b)))
+       (every (lambda (x y) (same-val-type-p x y ia ib)) a b)))
 
 (defun type-space-vector (module)
   "The type index space of MODULE (wasm-protocol:module-type-space) as a

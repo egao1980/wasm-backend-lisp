@@ -64,6 +64,18 @@
         (wasm-link-error () t))
       "a host function does not link at a concrete type"))
 
+(deftest concrete-ref-array-element
+  (let* ((i (instantiate (engine) (read-wat "(module (type $a (struct (field i32))) (type $b (struct (field i64)))
+  (type $v (array (mut (ref null $a))))
+  (func (export \"v\") (result (ref $v)) (array.new_default $v (i32.const 2)))
+  (func (export \"a\") (result (ref $a)) (struct.new $a (i32.const 1)))
+  (func (export \"b\") (result (ref $b)) (struct.new $b (i64.const 1))))")))
+         (v (first (invoke i "v" nil))))
+    (ok (value-error-p (setf (gc-array-element v 0) (first (invoke i "b" nil)))) "array element")
+    (let ((a (first (invoke i "a" nil))))
+      (setf (gc-array-element v 0) a)
+      (ok (eq a (gc-array-element v 0))))))
+
 (deftest array-length-bound
   (let ((inst (checks-instance :max-array-length 1000)))
     (ok (= 1000 (first (invoke inst "big" '(1000)))))

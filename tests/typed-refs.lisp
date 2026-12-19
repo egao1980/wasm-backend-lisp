@@ -25,15 +25,15 @@
   (let ((i (inst *refs-wat*)))
     (ok (equal '(42) (invoke i "call" '(41))) "call_ref")
     (ok (equal '(8) (invoke i "tail" '(7))) "return_call_ref")
-    (ok (equal '(0) (invoke i "on-null")) "br_on_null branches on null")
-    (ok (typep (first (invoke i "get-nn")) 'wasm-function) "a (ref $t) result is the function")))
+    (ok (equal '(0) (invoke i "on-null" '())) "br_on_null branches on null")
+    (ok (typep (first (invoke i "get-nn" '())) 'wasm-function) "a (ref $t) result is the function")))
 
 (deftest typed-refs-traps
   (let ((i (inst *refs-wat*)))
-    (ok (signals (invoke i "call-null") 'wasm-null-function-reference))
-    (ok (signals (invoke i "non-null") 'wasm-null-reference))))
+    (ok (signals (invoke i "call-null" '()) 'wasm-null-function-reference))
+    (ok (signals (invoke i "non-null" '()) 'wasm-null-reference))))
 
 (deftest typed-refs-snapshot-reloads
   (let* ((i (inst *refs-wat*))
-         (again (inst (write-wat (instance-snapshot i)))))
+         (again (inst (write-wat (snapshot-instance i)))))
     (ok (equal '(8) (invoke again "tail" '(7))) "the table init expression survives")))

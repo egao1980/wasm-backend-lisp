@@ -4,31 +4,25 @@ test-system: wasm-backend-lisp/tests
 brief: ../lane-cl-stack-wasm-3/docs/capabilities/wasm.md
 ---
 
-# WebAssembly 3.0, slice 1 in the interpreter (wasm-backend-lisp#7)
+# WebAssembly 3.0, slice 3 in the interpreter (wasm-backend-lisp#9)
 
-Make `lisp-engine` run the brief's section "WebAssembly 3.0, slice 1:
-multiple memories, 64-bit memories and tables" against wasm-protocol 0.8.0
-(published; bump the `:depends-on` version):
+Make `lisp-engine` run the brief's section "WebAssembly 3.0, slice 3: typed
+function references" against wasm-protocol 0.10.0 (bump the `:depends-on`
+version; system version 0.6.0):
 
-- Any number of memories; every memory instruction uses its memory index
-  (loads, stores, `memory.size/grow/fill/copy/init`, `data.drop` as before).
-- 64-bit memories and tables: addresses, sizes and offsets are unsigned 64-bit;
-  effective address = address + offset without wrapping, past the end traps;
-  i64 memories grow up to their maximum or 2^48 pages (the backend may refuse
-  growth it cannot allocate: `memory.grow` returns -1); `memory.size` /
-  `table.size` / `table.grow` give i64 results for i64 ones; `call_indirect`,
-  `table.*` take i64 indices on i64 tables; `extern-type` keeps the address type.
-- Data and element segment offsets of i64 memories and tables.
-- Debugger, redefinition and snapshots keep working; a snapshot of an instance
-  with an i64 memory saves and reloads, and runs under Node and Wasmtime.
+- `call_ref $t` and `return_call_ref $t` (the latter replaces the top frame,
+  like `return_call`); a null callee traps `wasm-null-function-reference`.
+- `ref.as_non_null` (null traps `wasm-null-reference`), `br_on_null`,
+  `br_on_non_null`.
+- Typed tables: `(table n (ref $t) init-expr)` fills every slot from the init
+  expression at instantiation; `table.grow` keeps its explicit init value.
+- `(ref $t)` / `(ref null $t)` values pass through params, results, locals,
+  globals, tables and host calls as the existing funcref values.
+- Debugger, redefinition and snapshots keep working; a snapshot of an
+  instance with a typed table and table init reloads and runs.
 
-Acceptance: `tests/spec.lisp` (`spec-3-suite`: every command of the 66 wg-3.0
-files passes; the 2.0 suite with the 15 superseded commands skipped by the
-runner) and `tests/memory64.lisp`. Every existing test stays green. The
+Acceptance: `tests/spec.lisp` (`spec-3-suite`: every command of the 81
+wg-3.0 files passes; the 2.0 suite with superseded commands skipped by the
+runner) and `tests/typed-refs.lisp`. Every existing test stays green. The
 benchmark (recursive fac(20) per call, a 10^6-iteration loop) must not get
 measurably slower.
-
-Do not edit `tests/`, this file or the brief. Version 0.4.0 in the .asd,
-README status line. Lisp files: lisp-mcp edits only (mcp__lisp-code__*),
-live image through mcp__lisp-image__* with a connection named after your step;
-disconnect it (kill) when you finish.

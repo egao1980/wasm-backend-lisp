@@ -64,7 +64,7 @@ NIL while the protocol has no :wg-3.0 suite."
 
 (deftest spec-3-suite-present
   ;; Slice 1 (#7): multi-memory/ (41) and memory64/ (25).
-  (ok (= 87 (length (spec-3-files))) (format nil "~D wg-3.0 files" (length (spec-3-files)))))
+  (ok (= 153 (length (spec-3-files))) (format nil "~D wg-3.0 files" (length (spec-3-files)))))
 
 (deftest-parametrize spec-3-suite
     ((path) :ids (mapcar (lambda (p) (enough-namestring p (spec-fixture-directory :suite :wg-3.0)))

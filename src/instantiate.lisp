@@ -11,7 +11,7 @@
     (dolist (node expression (first stack))
       (let ((arg (first (instruction-args node))))
         (push (ecase (instruction-op node)
-                ((:i32.const :i64.const) arg)
+                ((:i32.const :i64.const :v128.const) arg)
                 (:f32.const (make-wasm-float :f32 arg))
                 (:f64.const (make-wasm-float :f64 arg))
                 (:ref.null :null)

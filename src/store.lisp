@@ -86,7 +86,7 @@ or it is a declarative element segment. Passive segments, empty ones too, are no
 (defun zero-value (val-type)
   (if (typep val-type 'num-type)
       (let ((kind (num-type-kind val-type)))
-        (if (member kind '(:i32 :i64)) 0 (make-wasm-float kind 0)))
+        (if (member kind '(:i32 :i64 :v128)) 0 (make-wasm-float kind 0)))
       :null))
 
 (defun type-signature (instance use)

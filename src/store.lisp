@@ -106,6 +106,19 @@ NIL is the empty type. An index wins over inline params, as in validation."
            (values (car entry) (cdr entry))))
         (t (values (mapcar #'cdr (type-use-params use)) (type-use-results use)))))
 
+(defun check-concrete-ref (value type identities object)
+  "Signal wasm-value-error unless VALUE, a converted wasm value, is of TYPE when
+TYPE is a reference to a type index: its canonical type (wasm-protocol's
+identity, read in IDENTITIES) must match. OBJECT is the extern or GC object the
+value goes into. Other types were checked by TO-WASM-VALUE."
+  (when (and identities (typep type 'ref-type) (not (eq value :null)))
+    (let ((heap (ref-type-heap-type type)))
+      (unless (or (keywordp heap)
+                  (ref-value-matches-p value (canonical-heap-type heap identities)))
+        (error 'wasm-value-error :message (format nil "type mismatch for ~A" object)
+                                 :value value :type type))))
+  value)
+
 (defun same-val-type-p (x y ix iy)
   "X (of instance IX) and Y (of IY) are the same value type; type indices are
 compared structurally in their instances (NIL: compared by number)."
@@ -129,21 +142,27 @@ compared structurally in their instances (NIL: compared by number)."
   (and (= (length a) (length b))
        (every (lambda (x y) (same-val-type-p x y ia ib)) a b)))
 
-(defstruct (gc-layout (:constructor make-gc-layout (def identity kinds packs storages mutables defaults))
+(defstruct (gc-layout (:constructor make-gc-layout
+                                    (def identity kinds packs storages mutables defaults
+                                         &optional identities))
                       (:copier nil))
   "A struct or array type of an instance: DEF the module's own type-def, IDENTITY
 its canonical-type; per field (an array has one): KINDS (:i8 :i16 :i32 :i64 :f32
 :f64 :v128 or :ref), PACKS (8, 16 or NIL), STORAGES (the val-type a Lisp value is
-converted to; :i32 for a packed field), MUTABLES, DEFAULTS (the zero value)."
+converted to; :i32 for a packed field), MUTABLES, DEFAULTS (the zero value).
+IDENTITIES: the instance's canonical types, the context of type indices in
+STORAGES."
   def identity
   (kinds #() :type simple-vector)
   (packs #() :type simple-vector)
   (storages #() :type simple-vector)
   (mutables #() :type simple-vector)
-  (defaults #() :type simple-vector))
+  (defaults #() :type simple-vector)
+  (identities nil))
 
-(defun make-type-layout (type def identity)
-  "The gc-layout of TYPE, a struct-type or array-type, defined by DEF."
+(defun make-type-layout (type def identity &optional identities)
+  "The gc-layout of TYPE, a struct-type or array-type, defined by DEF; IDENTITIES
+are the canonical types of its module."
   (let ((fields (if (typep type 'struct-type)
                     (struct-type-fields type)
                     (list (array-type-field type)))))
@@ -165,7 +184,8 @@ converted to; :i32 for a packed field), MUTABLES, DEFAULTS (the zero value)."
        (each (lambda (f) (and (field-type-mutable f) t)))
        (each (lambda (f)
                (let ((storage (field-type-storage f)))
-                 (if (keywordp storage) 0 (zero-value storage)))))))))
+                 (if (keywordp storage) 0 (zero-value storage)))))
+       identities))))
 
 (defun type-space-vector (module identities)
   "The type index space of MODULE (wasm-protocol:module-type-space) as a
@@ -177,7 +197,7 @@ canonical-types."
          (lambda (type def identity)
            (if (typep type 'func-type)
                (cons (mapcar #'cdr (func-type-params type)) (func-type-results type))
-               (make-type-layout type def identity)))
+               (make-type-layout type def identity identities)))
          (module-type-space module)
          (concatenate 'simple-vector defs
                       (make-array (max 0 (- (length identities) (length defs)))
@@ -284,7 +304,9 @@ module's (a rec group member or a non-final type keeps its identity)."))
 (defclass lisp-global (global-extern)
   ((val-type :initarg :val-type :reader lisp-global-val-type)
    (mutable :initarg :mutable :reader lisp-global-mutable)
-   (value :initarg :value :accessor lisp-global-value)))
+   (value :initarg :value :accessor lisp-global-value)
+   (instance :initarg :instance :initform nil :reader lisp-global-instance
+             :documentation "The instance that defined it: the context of its type indices.")))
 
 (defmethod extern-type ((global lisp-global))
   (make-instance 'global :val-type (lisp-global-val-type global)
@@ -294,6 +316,9 @@ module's (a rec group member or a non-final type keeps its identity)."))
   (lisp-global-value global))
 
 (defmethod (setf global-value) (value (global lisp-global))
+  (let ((instance (lisp-global-instance global)))
+    (check-concrete-ref value (lisp-global-val-type global)
+                        (and instance (instance-identities instance)) global))
   (setf (lisp-global-value global) value))
 
 ;;; Memories
@@ -353,7 +378,14 @@ the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
   ((elements :initarg :elements :accessor lisp-table-elements)
    (maximum :initarg :maximum :accessor lisp-table-maximum)
    (ref-type :initarg :ref-type :reader lisp-table-ref-type)
-   (address-bits :initarg :address-bits :initform 32 :reader lisp-table-address-bits)))
+   (address-bits :initarg :address-bits :initform 32 :reader lisp-table-address-bits)
+   (instance :initarg :instance :initform nil :reader lisp-table-instance
+             :documentation "The instance that defined it: the context of its type indices.")))
+
+(defun check-table-value (table value)
+  (let ((instance (lisp-table-instance table)))
+    (check-concrete-ref value (lisp-table-ref-type table)
+                        (and instance (instance-identities instance)) table)))
 
 (defun grow-table (table delta init)
   "Grow TABLE by DELTA elements set to INIT: the old size, or NIL."
@@ -381,10 +413,10 @@ the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
   (length (lisp-table-elements table)))
 
 (defmethod table-grow ((table lisp-table) delta &optional (init :null))
-  (grow-table table delta init))
+  (grow-table table delta (check-table-value table init)))
 
 (defmethod table-ref ((table lisp-table) index)
   (svref (lisp-table-elements table) index))
 
 (defmethod (setf table-ref) (value (table lisp-table) index)
-  (setf (svref (lisp-table-elements table) index) value))
+  (setf (svref (lisp-table-elements table) index) (check-table-value table value)))

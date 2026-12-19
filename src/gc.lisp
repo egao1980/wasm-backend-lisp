@@ -53,7 +53,9 @@
 Signals wasm-access-error for an immutable field."
   (unless (svref (gc-layout-mutables layout) i)
     (error 'wasm-access-error :message "immutable field" :object object))
-  (pack layout i (to-wasm-value value (svref (gc-layout-storages layout) i))))
+  (let ((storage (svref (gc-layout-storages layout) i)))
+    (pack layout i (check-concrete-ref (to-wasm-value value storage) storage
+                                       (gc-layout-identities layout) object))))
 
 (defun check-lisp-index (object index length)
   (unless (and (integerp index) (< -1 index length))
@@ -108,10 +110,18 @@ Signals wasm-access-error for an immutable field."
 (defun default-struct (layout)
   (make-lisp-struct layout (copy-seq (gc-layout-defaults layout))))
 
+(defun check-array-length (n)
+  "Trap (wasm-exhaustion, \"out of memory\") when an array of N elements is longer
+than the running engine's :max-array-length."
+  (when (and *run* (> n (engine-max-array-length (run-engine *run*))))
+    (trap 'wasm-exhaustion :message "out of memory")))
+
 (defun new-array (layout n value)
+  (check-array-length n)
   (make-lisp-array layout (make-array n :initial-element (pack layout 0 value))))
 
 (defun default-array (layout n)
+  (check-array-length n)
   (make-lisp-array layout (make-array n :initial-element (svref (gc-layout-defaults layout) 0))))
 
 (defun fixed-array (layout values)

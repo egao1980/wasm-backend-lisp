@@ -1,0 +1,88 @@
+(in-package #:wasm-backend-lisp/tests)
+
+;;; GC values from Lisp checked against their concrete type (#19), and a bound
+;;; on array.new (#20).
+
+(defparameter *checks-wat*
+  "(module
+     (type $a (struct (field i32) (field i32)))
+     (type $b (struct (field i32)))
+     (type $arr (array i32))
+     (type $box (struct (field $r (mut (ref null $a)))))
+     (global $g (export `g`) (mut (ref null $a)) (ref.null $a))
+     (table $t (export `t`) 2 (ref null $a))
+     (func (export `mka`) (result (ref $a)) (struct.new $a (i32.const 1) (i32.const 2)))
+     (func (export `mkb`) (result (ref $b)) (struct.new $b (i32.const 1)))
+     (func (export `mkarr`) (result (ref $arr)) (array.new $arr (i32.const 1) (i32.const 3)))
+     (func (export `mkbox`) (result (ref $box)) (struct.new_default $box))
+     (func (export `get`) (param (ref $a)) (result i32) (struct.get $a 1 (local.get 0)))
+     (func (export `big`) (param i32) (result i32)
+       (array.len (array.new_default $arr (local.get 0)))))")
+
+(defun host-give-type ()
+  "A host function type with a concrete result, (func (result (ref null 0))), read from WAT."
+  (type-def-type (second (module-types (read-wat "(module (type (struct (field i32) (field i32)))
+  (type (func (result (ref null 0)))))")))))
+
+(defun checks-instance (&rest engine-initargs)
+  (instantiate (apply #'engine engine-initargs) (read-wat (substitute #\" #\` *checks-wat*))))
+
+(defmacro value-error-p (form)
+  `(handler-case (progn ,form nil)
+     (wasm-value-error () t)))
+
+(deftest concrete-ref-checks
+  (let* ((inst (checks-instance))
+         (a (first (invoke inst "mka" '())))
+         (b (first (invoke inst "mkb" '())))
+         (arr (first (invoke inst "mkarr" '())))
+         (box (first (invoke inst "mkbox" '())))
+         (g (instance-export inst "g"))
+         (tab (instance-export inst "t")))
+    (ok (value-error-p (invoke inst "get" (list b))) "invoke: a $b struct is not a $a")
+    (ok (value-error-p (invoke inst "get" (list arr))) "invoke: an array is not a $a")
+    (ok (= 2 (first (invoke inst "get" (list a)))))
+    (ok (value-error-p (setf (global-value g) b)) "global")
+    (setf (global-value g) a)
+    (ok (eq a (global-value g)))
+    (ok (value-error-p (setf (table-ref tab 0) b)) "table set")
+    (ok (value-error-p (table-grow tab 1 arr)) "table grow init")
+    (setf (table-ref tab 1) a)
+    (ok (eq a (table-ref tab 1)))
+    (ok (value-error-p (setf (gc-struct-field box 0) b)) "struct field")
+    (setf (gc-struct-field box 0) a)
+    (ok (eq a (gc-struct-field box 0))))
+  ;; A host function has no type context, so it cannot stand for an import of a
+  ;; concrete reference type: its results are only ever of abstract types, which
+  ;; to-wasm-value checks.
+  (ok (handler-case
+          (progn (instantiate (engine)
+                              (read-wat "(module (type $a (struct (field i32) (field i32)))
+  (import \"host\" \"give\" (func (result (ref null $a)))))")
+                              :imports (list (cons "host" (list (cons "give" (make-host-function (host-give-type) (lambda () :null)))))))
+            nil)
+        (wasm-link-error () t))
+      "a host function does not link at a concrete type"))
+
+(deftest concrete-ref-array-element
+  (let* ((i (instantiate (engine) (read-wat "(module (type $a (struct (field i32))) (type $b (struct (field i64)))
+  (type $v (array (mut (ref null $a))))
+  (func (export \"v\") (result (ref $v)) (array.new_default $v (i32.const 2)))
+  (func (export \"a\") (result (ref $a)) (struct.new $a (i32.const 1)))
+  (func (export \"b\") (result (ref $b)) (struct.new $b (i64.const 1))))")))
+         (v (first (invoke i "v" nil))))
+    (ok (value-error-p (setf (gc-array-element v 0) (first (invoke i "b" nil)))) "array element")
+    (let ((a (first (invoke i "a" nil))))
+      (setf (gc-array-element v 0) a)
+      (ok (eq a (gc-array-element v 0))))))
+
+(deftest array-length-bound
+  (let ((inst (checks-instance :max-array-length 1000)))
+    (ok (= 1000 (first (invoke inst "big" '(1000)))))
+    (ok (handler-case (progn (invoke inst "big" '(1001)) nil)
+          (wasm-exhaustion (c) (search "out of memory" (princ-to-string c))))
+        "past the bound: an exhaustion trap")
+    (ok (handler-case (progn (invoke inst "big" (list -1)) nil)
+          (wasm-exhaustion () t))
+        "2^32-1 elements traps instead of exhausting the heap"))
+  (ok (= (expt 2 26) (wasm-backend-lisp:engine-max-array-length (engine))) "the default bound"))

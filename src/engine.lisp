@@ -5,12 +5,17 @@
 (defclass lisp-engine (wasm-engine)
   ((calls :initform (atomic-protocol:make-atomic-reference :value '()) :reader engine-call-list)
    (breakpoints :initform (atomic-protocol:make-atomic-reference :value '())
-                :reader engine-breakpoint-list))
+                :reader engine-breakpoint-list)
+   (max-array-length :initarg :max-array-length :initform (expt 2 26)
+                     :accessor engine-max-array-length
+                     :documentation "The longest array array.new and array.new_default
+allocate; a longer one traps (wasm-exhaustion, \"out of memory\")."))
   (:documentation "The wasm-protocol engine of this system: an interpreter for
-WebAssembly 2.0 and the 3.0 slices shipped so far (SIMD, relaxed SIMD and
-garbage collection included), with its own frame stack and a live debugger
-(slice 5b). Initargs :max-depth and :fuel as wasm-engine. CALLS and BREAKPOINTS
-are atomic references to lists (atomic-protocol): other threads read them."))
+WebAssembly 3.0 (SIMD, relaxed SIMD and garbage collection included), with its
+own frame stack and a live debugger (slice 5b). Initargs :max-depth and :fuel as
+wasm-engine, :max-array-length (default 2^26 elements) bounds array.new. CALLS
+and BREAKPOINTS are atomic references to lists (atomic-protocol): other threads
+read them."))
 
 (defmethod engine-capabilities ((engine lisp-engine))
   "Fuel, the debugger (#2) and snapshots (#3)."

@@ -59,9 +59,13 @@
                                          :value (eval-const instance (global-init global)))
                           (instance-globals instance)))
     (dolist (table (module-tables module))
-      (let ((limits (table-limits table)))
+      (let ((limits (table-limits table))
+            (init (table-init table)))
         (vector-push-extend (make-instance 'lisp-table
-                                           :elements (make-array (limits-min limits) :initial-element :null)
+                                           :elements (make-array (limits-min limits)
+                                                                 :initial-element (if init
+                                                                                      (eval-const instance init)
+                                                                                      :null))
                                            :maximum (limits-max limits)
                                            :ref-type (table-ref-type table)
                                            :address-bits (address-bits limits))

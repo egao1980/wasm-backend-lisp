@@ -56,3 +56,18 @@ failure (fuel exhaustion never matches an assertion).")
 (deftest-parametrize spec-suite
     ((path) :ids (mapcar #'pathname-name (spec-files)) :rows (spec-files))
   (check-spec-file path))
+
+(defun spec-3-files ()
+  "The frozen wg-3.0 files shipped so far (wasm-protocol#4, one slice at a time);
+NIL while the protocol has no :wg-3.0 suite."
+  (ignore-errors (spec-fixture-files :suite :wg-3.0)))
+
+(deftest spec-3-suite-present
+  ;; Slice 1 (#7): multi-memory/ (41) and memory64/ (25).
+  (ok (= 66 (length (spec-3-files))) (format nil "~D wg-3.0 files" (length (spec-3-files)))))
+
+(deftest-parametrize spec-3-suite
+    ((path) :ids (mapcar (lambda (p) (enough-namestring p (spec-fixture-directory :suite :wg-3.0)))
+                         (spec-3-files))
+     :rows (spec-3-files))
+  (check-spec-file path))

@@ -88,22 +88,27 @@
 
 (defun indirect-callee (run frame table-idx use)
   "The callee of call_indirect / return_call_indirect: the table element at the
-popped index, checked against USE."
+popped index, checked against USE: its canonical-type a subtype of USE's
+(wasm-protocol); a function extern with no identity structurally."
   (let* ((instance (act-instance frame))
          (table (aref (instance-tables instance) (idx-n table-idx)))
          (elements (lisp-table-elements table))
          (i (ux (pop-value run) (lisp-table-address-bits table))))
     (when (>= i (length elements))
       (trap 'wasm-undefined-element :element i))
-    (let ((callee (svref elements i)))
-      (when (eq callee :null)
-        (trap 'wasm-uninitialized-element :element i))
-      (multiple-value-bind (params results) (type-signature instance use)
-        (multiple-value-bind (have-params have-results) (callee-signature callee)
-          (let ((home (and (typep callee 'lisp-function) (cell-instance callee))))
-            (unless (and (same-val-types-p params have-params instance home)
-                         (same-val-types-p results have-results instance home))
-              (trap 'wasm-indirect-call-type-mismatch)))))
+    (let* ((callee (svref elements i))
+           (have (cond ((eq callee :null)
+                        (trap 'wasm-uninitialized-element :element i))
+                       ((typep callee 'lisp-function) (cell-identity callee))
+                       (t (extern-type-identity callee)))))
+      (unless (if have
+                  (let ((expected (use-identity instance use)))
+                    (or (eq have expected) (canonical-subtype-p have expected)))
+                  (multiple-value-bind (params results) (type-signature instance use)
+                    (multiple-value-bind (have-params have-results) (callee-signature callee)
+                      (and (same-val-types-p params have-params)
+                           (same-val-types-p results have-results)))))
+        (trap 'wasm-indirect-call-type-mismatch))
       callee)))
 
 (defop :call_indirect (run frame node)

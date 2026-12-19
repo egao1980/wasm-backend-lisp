@@ -28,6 +28,11 @@
    (globals :initform (space-vector) :reader instance-globals)
    (tags :initform (space-vector) :reader instance-tags)
    (types :initform #() :accessor instance-types)
+   (identities :initform #() :accessor instance-identities)
+   (type-context :initform nil :accessor instance-type-context)
+   (use-identities :initform (make-hash-table :test 'eq) :reader instance-use-identities)
+   (use-lock :initform (concurrency-protocol:make-lock :name "wasm-backend-lisp type uses")
+             :reader instance-use-lock)
    (elems :initform #() :accessor instance-elems)
    (datas :initform #() :accessor instance-datas)
    (elem-drops :initform 0 :type unsigned-byte :accessor instance-elem-drops)
@@ -36,7 +41,10 @@
   (:documentation "An instance of the interpreter. Index spaces are adjustable
 vectors (imports first); ELEMS and DATAS the segments' contents (empty when dropped,
 an empty passive segment too); ELEM-DROPS and DATA-DROPS bitmasks, bit N set when
-segment N is dropped. Only DROP-SEGMENT sets a bit, only UNDROP-SEGMENT clears one."))
+segment N is dropped. Only DROP-SEGMENT sets a bit, only UNDROP-SEGMENT clears one.
+TYPES: the type index space as the run uses it (INSTALL-TYPES); IDENTITIES: its
+canonical-types (wasm-protocol); TYPE-CONTEXT: the module they come from;
+USE-IDENTITIES: inline type use -> its canonical-type, under USE-LOCK."))
 
 (defun drop-segment (instance kind n)
   "Drop segment N of KIND (:elem or :data) of INSTANCE: its contents emptied, its
@@ -121,13 +129,88 @@ compared structurally in their instances (NIL: compared by number)."
   (and (= (length a) (length b))
        (every (lambda (x y) (same-val-type-p x y ia ib)) a b)))
 
-(defun type-space-vector (module)
+(defstruct (gc-layout (:constructor make-gc-layout (def identity kinds packs storages mutables defaults))
+                      (:copier nil))
+  "A struct or array type of an instance: DEF the module's own type-def, IDENTITY
+its canonical-type; per field (an array has one): KINDS (:i8 :i16 :i32 :i64 :f32
+:f64 :v128 or :ref), PACKS (8, 16 or NIL), STORAGES (the val-type a Lisp value is
+converted to; :i32 for a packed field), MUTABLES, DEFAULTS (the zero value)."
+  def identity
+  (kinds #() :type simple-vector)
+  (packs #() :type simple-vector)
+  (storages #() :type simple-vector)
+  (mutables #() :type simple-vector)
+  (defaults #() :type simple-vector))
+
+(defun make-type-layout (type def identity)
+  "The gc-layout of TYPE, a struct-type or array-type, defined by DEF."
+  (let ((fields (if (typep type 'struct-type)
+                    (struct-type-fields type)
+                    (list (array-type-field type)))))
+    (flet ((each (fn)
+             (map 'simple-vector fn fields)))
+      (make-gc-layout
+       def identity
+       (each (lambda (f)
+               (let ((storage (field-type-storage f)))
+                 (typecase storage
+                   (keyword storage)
+                   (num-type (num-type-kind storage))
+                   (t :ref)))))
+       (each (lambda (f)
+               (case (field-type-storage f) (:i8 8) (:i16 16))))
+       (each (lambda (f)
+               (let ((storage (field-type-storage f)))
+                 (if (keywordp storage) :i32 storage))))
+       (each (lambda (f) (and (field-type-mutable f) t)))
+       (each (lambda (f)
+               (let ((storage (field-type-storage f)))
+                 (if (keywordp storage) 0 (zero-value storage)))))))))
+
+(defun type-space-vector (module identities)
   "The type index space of MODULE (wasm-protocol:module-type-space) as a
-simple-vector of (params . results) val-type lists, the form the run uses."
-  (map 'simple-vector
-       (lambda (type)
-         (cons (mapcar #'cdr (func-type-params type)) (func-type-results type)))
-       (module-type-space module)))
+simple-vector, the form the run uses: (params . results) val-type lists for a
+function type, a gc-layout for a struct or array type. IDENTITIES: its
+canonical-types."
+  (let ((defs (coerce (module-types module) 'simple-vector)))
+    (map 'simple-vector
+         (lambda (type def identity)
+           (if (typep type 'func-type)
+               (cons (mapcar #'cdr (func-type-params type)) (func-type-results type))
+               (make-type-layout type def identity)))
+         (module-type-space module)
+         (concatenate 'simple-vector defs
+                      (make-array (max 0 (- (length identities) (length defs)))
+                                  :initial-element nil))
+         identities)))
+
+(defun install-types (instance module)
+  "Set the type data of INSTANCE from MODULE (instantiation, redefinition)."
+  (let ((identities (module-type-identities module)))
+    (setf (instance-identities instance) identities
+          (instance-type-context instance) module
+          (instance-types instance) (type-space-vector module identities))
+    (concurrency-protocol:with-lock ((instance-use-lock instance))
+      (clrhash (instance-use-identities instance)))
+    instance))
+
+(defun use-identity (instance use)
+  "The canonical-type of type use USE (NIL: the empty function type) in INSTANCE.
+An inline use is a final singleton function type, computed once per use."
+  (let ((index (and use (type-use-index use))))
+    (if index
+        (svref (instance-identities instance) (idx-n index))
+        (let ((table (instance-use-identities instance)))
+          (or (concurrency-protocol:with-lock ((instance-use-lock instance))
+                (gethash use table))
+              (let ((identity
+                      (multiple-value-bind (params results) (type-signature instance use)
+                        (func-type-identity
+                         (make-instance 'func-type :params (mapcar (lambda (v) (cons nil v)) params)
+                                                   :results results)
+                         (instance-type-context instance)))))
+                (concurrency-protocol:with-lock ((instance-use-lock instance))
+                  (setf (gethash use table) identity))))))))
 
 ;;; Function cells
 
@@ -139,23 +222,30 @@ simple-vector of (params . results) val-type lists, the form the run uses."
    (results :accessor cell-results)
    (nparams :accessor cell-nparams)
    (nresults :accessor cell-nresults)
-   (locals :accessor cell-locals))
+   (locals :accessor cell-locals)
+   (identity :initform nil :accessor cell-identity))
   (:documentation "The cell of a function: the one extern handed out for it. Calls
-reach the body through the cell at call time (#2 redefines by CELL-INSTALL)."))
+reach the body through the cell at call time (#2 redefines by CELL-INSTALL).
+IDENTITY: the canonical-type of its type."))
 
 (defun cell-install (cell func index)
   "Make CELL run FUNC, function INDEX of its instance. Returns CELL."
-  (multiple-value-bind (params results)
-      (type-signature (cell-instance cell) (func-type-use func))
-    (setf (cell-func cell) func
-          (cell-idx cell) (make-idx index :name (func-name func))
-          (cell-params cell) params
-          (cell-results cell) results
-          (cell-nparams cell) (length params)
-          (cell-nresults cell) (length results)
-          (cell-locals cell) (map 'simple-vector (lambda (local) (zero-value (cdr local)))
-                                  (func-locals func))))
+  (let ((instance (cell-instance cell)))
+    (multiple-value-bind (params results)
+        (type-signature instance (func-type-use func))
+      (setf (cell-func cell) func
+            (cell-idx cell) (make-idx index :name (func-name func))
+            (cell-params cell) params
+            (cell-results cell) results
+            (cell-nparams cell) (length params)
+            (cell-nresults cell) (length results)
+            (cell-identity cell) (use-identity instance (func-type-use func))
+            (cell-locals cell) (map 'simple-vector (lambda (local) (zero-value (cdr local)))
+                                    (func-locals func)))))
   cell)
+
+(defmethod extern-type-identity ((cell lisp-function))
+  (cell-identity cell))
 
 (defmethod extern-type ((cell lisp-function))
   (make-instance 'func-type :params (mapcar (lambda (v) (cons nil v)) (cell-params cell))
@@ -172,9 +262,24 @@ reach the body through the cell at call time (#2 redefines by CELL-INSTALL)."))
 
 ;;; Tags
 
+(defclass lisp-tag (tag-extern)
+  ((identity :initarg :identity :reader lisp-tag-identity))
+  (:documentation "A tag defined by a module: its type's canonical-type is the
+module's (a rec group member or a non-final type keeps its identity)."))
+
+(defmethod extern-type-identity ((tag lisp-tag))
+  (lisp-tag-identity tag))
+
 (defun make-tag (instance tag)
   "A fresh tag-extern for the tag field TAG of INSTANCE (its params, its $name)."
-  (make-host-tag (type-signature instance (tag-type-use tag)) :name (tag-name tag)))
+  (let ((use (tag-type-use tag)))
+    (make-instance 'lisp-tag
+                   :type (make-instance 'func-type
+                                        :params (mapcar (lambda (v) (cons nil v))
+                                                        (type-signature instance use))
+                                        :results '())
+                   :name (tag-name tag)
+                   :identity (use-identity instance use))))
 
 (defclass lisp-global (global-extern)
   ((val-type :initarg :val-type :reader lisp-global-val-type)

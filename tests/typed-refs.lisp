@@ -26,7 +26,7 @@
     (ok (equal '(42) (invoke i "call" '(41))) "call_ref")
     (ok (equal '(8) (invoke i "tail" '(7))) "return_call_ref")
     (ok (equal '(0) (invoke i "on-null" '())) "br_on_null branches on null")
-    (ok (typep (first (invoke i "get-nn" '())) 'wasm-function) "a (ref $t) result is the function")))
+    (ok (typep (first (invoke i "get-nn" '())) 'function-extern) "a (ref $t) result is the function")))
 
 (deftest typed-refs-traps
   (let ((i (inst *refs-wat*)))

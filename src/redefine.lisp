@@ -75,6 +75,8 @@ VECTOR extended for it when new."
       (values (length vector) (concatenate 'simple-vector vector (vector nil)))))
 
 (defun redefine-segment (instance new old module)
+  "Put NEW in place of OLD (or add it): not dropped, then applied and dropped when
+active, dropped when declarative."
   (etypecase new
     (element-segment
      (multiple-value-bind (n elems)
@@ -82,18 +84,20 @@ VECTOR extended for it when new."
        (setf (svref elems n)
              (map 'simple-vector (lambda (item) (eval-const instance item)) (elem-items new))
              (instance-elems instance) elems)
+       (undrop-segment instance :elem n)
        (case (elem-mode new)
          (:active (init-table instance new n)
-          (setf (svref elems n) #()))
-         (:declarative (setf (svref elems n) #())))))
+                  (drop-segment instance :elem n))
+         (:declarative (drop-segment instance :elem n)))))
     (data-segment
      (multiple-value-bind (n datas)
          (segment-slot (instance-datas instance) old (module-datas module))
        (setf (svref datas n) (coerce (data-bytes new) 'octets)
              (instance-datas instance) datas)
+       (undrop-segment instance :data n)
        (when (eq (data-mode new) :active)
          (init-memory instance new n)
-         (setf (svref datas n) (make-octets 0)))))))
+         (drop-segment instance :data n))))))
 
 (defmethod engine-redefine-fields ((instance lisp-instance) fields replaces module)
   (let ((old-module (instance-module instance))

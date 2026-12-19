@@ -58,7 +58,8 @@
                                            :elements (make-array (limits-min limits) :initial-element init)
                                            :maximum (limits-max limits)
                                            :ref-type (table-ref-type new)
-                                           :address-bits (address-bits limits))
+                                           :address-bits (address-bits limits)
+                                           :instance instance)
                             (instance-tables instance)))))
 
 (defun redefine-export (instance new old)
@@ -130,7 +131,8 @@ active, dropped when declarative."
                    (vector-push-extend (make-instance 'lisp-global
                                                       :val-type (global-val-type field)
                                                       :mutable (global-mutable field)
-                                                      :value value)
+                                                      :value value
+                                                      :instance instance)
                                        (instance-globals instance)))))
             (table (redefine-table instance field old old-module))
             (tag (unless old

@@ -63,8 +63,9 @@ NIL while the protocol has no :wg-3.0 suite."
   (ignore-errors (spec-fixture-files :suite :wg-3.0)))
 
 (deftest spec-3-suite-present
-  ;; Slice 1 (#7): multi-memory/ (41) and memory64/ (25); slice 6 (#12): GC, 175.
-  (ok (= 175 (length (spec-3-files))) (format nil "~D wg-3.0 files" (length (spec-3-files)))))
+  ;; Slice 1 (#7): multi-memory/ (41) and memory64/ (25); slice 6 (#12): GC, 175;
+  ;; wasm-protocol 0.16.0 (#44): the whole wg-3.0 core suite, 258.
+  (ok (= 258 (length (spec-3-files))) (format nil "~D wg-3.0 files" (length (spec-3-files)))))
 
 (deftest-parametrize spec-3-suite
     ((path) :ids (mapcar (lambda (p) (enough-namestring p (spec-fixture-directory :suite :wg-3.0)))

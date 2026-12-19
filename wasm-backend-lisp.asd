@@ -1,9 +1,9 @@
 (defsystem "wasm-backend-lisp"
-  :version "0.9.0"
+  :version "0.10.0"
   :description "WebAssembly interpreter in Common Lisp for wasm-protocol: live frames, traps as conditions with restarts, stepping, sessions saved as .wasm"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "wasm-protocol" "0.14.0") "atomic-protocol" "concurrency-protocol")
+  :depends-on ((:version "wasm-protocol" "0.16.0") "atomic-protocol" "concurrency-protocol")
   :pathname "src"
   :serial t
   :components ((:file "package")
@@ -48,7 +48,8 @@
                (:file "typed-refs")
                (:file "exceptions")
                (:file "simd")
-               (:file "gc"))
+               (:file "gc")
+               (:file "gc-checks"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "Tests failed: ~A" (component-name c)))))

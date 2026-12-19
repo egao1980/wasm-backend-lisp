@@ -24,8 +24,8 @@ Alpha. Most of the code is written by AI agents (Claude) under my direction, and
 
 What runs:
 
-- WebAssembly 2.0 core. The whole official spec suite (`wg-2.0`, 90 files) passes.
-- WebAssembly 3.0: multiple memories, 64-bit memories and tables, tail calls, typed function references, exceptions, SIMD and relaxed SIMD, and garbage collection. All 175 `wg-3.0` spec files pass.
+- WebAssembly 3.0 core, all of it. The whole official spec suite (`wg-3.0`, 258 files) passes: multiple memories, 64-bit memories and tables, tail calls, typed function references, exceptions, SIMD and relaxed SIMD, garbage collection, extended constant expressions.
+- The 2.0 suite (`wg-2.0`, 90 files) passes too, minus the commands whose meaning 3.0 changed.
 
 GC objects (structs, arrays, `i31`) are plain Lisp objects, owned by the Lisp garbage collector. Casts and linking use wasm-protocol's type identity, so two modules that define the same types can share objects.
 
@@ -67,6 +67,8 @@ A call can be bounded. Fuel is a budget of instructions; `:max-depth` limits how
 (stack-wasm:invoke *i* "fac" '(100000) :max-depth 1000)
 ;; signals WASM-CALL-STACK-EXHAUSTED: "call stack exhausted: func 0 $fac, call (body 2 else 4)"
 ```
+
+GC arrays are bounded too: `array.new` longer than the engine's `:max-array-length` (default 2^26 elements) traps with "out of memory" (a `wasm-exhaustion`) instead of filling the Lisp heap. Values you pass in from Lisp (arguments, globals, tables, struct and array fields) are checked against their exact struct or array type and signal `wasm-value-error` when they do not fit.
 
 ## Catch a trap and fix it
 
@@ -234,7 +236,7 @@ The engine API is [wasm-protocol](https://github.com/egao1980/wasm-protocol#refe
 
 | | |
 |---|---|
-| Class | `lisp-engine`, initargs `:fuel` and `:max-depth` (defaults for every call). |
+| Class | `lisp-engine`, initargs `:fuel` and `:max-depth` (defaults for every call), `:max-array-length` (`engine-max-array-length`). |
 | Capabilities | `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
 | Restarts at a stop | `retry-instruction`, `use-value`, `restart-frame`, `return-from-frame`; also `continue` and `step-into` / `step-over` / `step-out` at a step or breakpoint. |
 | Stack | Its own frame stack: WebAssembly calls do not grow the Lisp stack. |

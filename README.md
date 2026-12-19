@@ -1,28 +1,254 @@
 # wasm-backend-lisp
 
-A WebAssembly interpreter written in Common Lisp, the first engine for [wasm-protocol](https://github.com/egao1980/wasm-protocol). Part of [cl-stack](https://github.com/egao1980/cl-stack).
+A WebAssembly interpreter written in Common Lisp. It runs modules read with [wasm-protocol](https://github.com/egao1980/wasm-protocol), in your Lisp image, with no native library and no helper process.
 
-**Status: alpha, 0.9.0.** WebAssembly 3.0 garbage collection runs ([#12](https://github.com/egao1980/wasm-backend-lisp/issues/12)): structs, arrays and i31refs are Lisp objects (wasm-protocol's `gc-struct`, `gc-array`, `i31`), casts and linking use wasm-protocol's canonical type identity, and all 175 wg-3.0 files pass. WebAssembly 3.0 multiple memories and 64-bit memories and tables run ([#7](https://github.com/egao1980/wasm-backend-lisp/issues/7)): the 66 wg-3.0 `multi-memory/` and `memory64/` files pass. Tail calls too ([#8](https://github.com/egao1980/wasm-backend-lisp/issues/8)): `return_call` and `return_call_indirect` replace the top frame. WebAssembly 2.0 without SIMD runs: the whole wg-2.0 spec suite passes (90 files; assert_return 21453 of 21453, assert_trap 2388 of 2388, assert_exhaustion 15 of 15, assert_unlinkable 83 of 83). The debugger ([#2](https://github.com/egao1980/wasm-backend-lisp/issues/2)) and saving a session as a standard `.wasm` ([#3](https://github.com/egao1980/wasm-backend-lisp/issues/3): `snapshot-instance` then `write-wasm`) are in: capabilities `(:fuel :live-frames :step :interrupt :redefine :snapshot)`. Plan in [cl-stack#946](https://github.com/egao1980/cl-stack/issues/946). Claude does most of the typing here, I steer.
+It keeps the WebAssembly call stack as plain Lisp data. So when a call fails, it stops right there with the stack intact: you can look at the frames and their locals, redefine the broken function, and restart the call. The way you would in a Lisp debugger.
+
+## Why it exists
+
+Fast WebAssembly runtimes exist. They unwind the stack on an error and give you a message. I want a trap to stop with the stack still live, so the code can be fixed and the call carried on, the way a Lisp image does it. And I want to save the whole session as a standard `.wasm` file when I'm done.
+
+There are three pieces:
+
+| Repo | What it is |
+|------|------------|
+| [wasm-protocol](https://github.com/egao1980/wasm-protocol) | Modules as Lisp data: WAT and `.wasm` in and out, validation, the engine and debugger interface. |
+| **wasm-backend-lisp** (this one) | The interpreter. |
+| [repl-backend-wasm](https://github.com/egao1980/repl-backend-wasm) | A REPL where you type annotated WAT: definitions add to a live module, bare instructions run. |
+
+The goal behind all three is [cl-stack-micro](https://github.com/egao1980/cl-stack-micro#wat-mode), an LLM harness. In its WAT mode the model's replies are WAT, run in that REPL on this interpreter.
+
+## Status
+
+Alpha. Most of the code is written by AI agents (Claude) under my direction, and I review and steer.
+
+What runs:
+
+- WebAssembly 2.0 core. The whole official spec suite (`wg-2.0`, 90 files) passes.
+- WebAssembly 3.0: multiple memories, 64-bit memories and tables, tail calls, typed function references, exceptions, SIMD and relaxed SIMD, and garbage collection. All 175 `wg-3.0` spec files pass.
+
+GC objects (structs, arrays, `i31`) are plain Lisp objects, owned by the Lisp garbage collector. Casts and linking use wasm-protocol's type identity, so two modules that define the same types can share objects.
+
+It is slow next to a JIT. On SBCL a recursive `fac(20)` takes about 8 µs, and a loop of a million iterations about 0.15 s. Floats are computed on bit patterns, so results are the same on SBCL, CCL, ECL and ABCL, NaN payloads included.
+
+## Install
+
+Published to the cl-stack registry. Name it in your system's `:depends-on` and run `cl-repo sync` in the project; `cl-repo install wasm-backend-lisp` pulls it outside a project. It brings `wasm-protocol` with it.
 
 ```lisp
-(defvar *e* (make-instance 'wasm-backend-lisp:lisp-engine :max-depth 100000))  ; :fuel too
-(defvar *i* (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
-  (func $fac (export \"fac\") (param i64) (result i64)
-    (if (result i64) (i64.eqz (local.get 0)) (then (i64.const 1))
-      (else (i64.mul (local.get 0) (call $fac (i64.sub (local.get 0) (i64.const 1))))))))")))
-(stack-wasm:invoke *i* "fac" '(20))             ; => (2432902008176640000)
-(stack-wasm:invoke *i* "fac" '(20) :fuel 10)    ; signals the protocol's fuel condition
+(asdf:load-system "wasm-backend-lisp")
 ```
 
-- The whole engine API is [wasm-protocol](https://github.com/egao1980/wasm-protocol)'s engine protocol; this package exports only `lisp-engine`.
-- Own frame stack: wasm calls and blocks never recurse on the Lisp stack, so deep recursion ends in the protocol's exhaustion trap, never a Lisp stack overflow. Calls go through the function's cell.
-- Traps are signalled where they happen, with the wasm stack still in place. Every stop (trap, host error, interrupt, step, breakpoint) has the protocol's restarts: `retry-instruction`, `use-value`, `restart-frame`, `return-from-frame`, `continue`, `step-into` / `step-over` / `step-out`.
-- While a call is stopped, `call-frames` gives its frames (locals, operands, path; readable from any thread), `eval-in-frame` runs wasm in one, and `redefine-fields` changes the live instance: restart the frame and it runs the new body.
-- `interrupt-call` stops a running call from another thread; breakpoints by function entry, instruction node or path.
-- Floats are computed on bit patterns and exact rationals, no host float arithmetic: results are bit-exact on SBCL, CCL, ECL and ABCL, NaN payloads included.
-- Not fast: on SBCL a recursive `fac(20)` takes about 9 µs, a 10⁶-iteration loop about 0.2–0.3 s. The debugger costs a plain run nothing measurable: one countdown check per instruction, in place of the old fuel check.
+This package exports one thing, the engine class `lisp-engine`. Everything else you call is wasm-protocol's (nickname `stack-wasm`).
 
-Why an interpreter in Lisp when fast runtimes exist: I want a trap to stop with the wasm stack still live, so the code can be fixed and the call carried on, the way a Lisp image does it. It keeps its own frame stack, so frames, locals and stepping are plain data, a session can be saved as a standard `.wasm` file, and GC objects are Lisp objects. It will be slow next to a JIT.
+## A first example
+
+Make an engine, instantiate a module on it, and call an exported function with Lisp values. Results come back as a list.
+
+```lisp
+(defvar *e* (make-instance 'wasm-backend-lisp:lisp-engine))
+
+(defvar *i* (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (func $fac (export \"fac\") (param $n i64) (result i64)
+    (if (result i64) (i64.eqz (local.get $n))
+      (then (i64.const 1))
+      (else (i64.mul (local.get $n)
+                     (call $fac (i64.sub (local.get $n) (i64.const 1))))))))")))
+
+(stack-wasm:invoke *i* "fac" '(20))   ; => (2432902008176640000)
+```
+
+A call can be bounded. Fuel is a budget of instructions; `:max-depth` limits how deep calls nest. Running out of either signals a Lisp condition you can handle. Deep recursion never overflows the Lisp stack.
+
+```lisp
+(stack-wasm:invoke *i* "fac" '(20) :fuel 10)
+;; signals WASM-FUEL-EXHAUSTED: "fuel exhausted: func 0 $fac, if (body 2)"
+
+(stack-wasm:invoke *i* "fac" '(100000) :max-depth 1000)
+;; signals WASM-CALL-STACK-EXHAUSTED: "call stack exhausted: func 0 $fac, call (body 2 else 4)"
+```
+
+## Catch a trap and fix it
+
+A trap is WebAssembly's runtime error: divide by zero, a read past the end of memory. Here it is a Lisp condition, signalled before anything unwinds. A `handler-bind` handler sees the live call, and can pick a restart: a named way to carry on.
+
+This handler prints where the call stopped, redefines `$avg` so it handles zero, and restarts the frame. The call finishes with the new code:
+
+```lisp
+(defvar *avg* (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (func $avg (export \"avg\") (param $sum i32) (param $n i32) (result i32)
+    (i32.div_s (local.get $sum) (local.get $n))))")))
+
+(handler-bind ((stack-wasm:wasm-trap
+                 (lambda (c)
+                   (let ((frame (first (stack-wasm:call-frames (stack-wasm:wasm-stop-call c)))))
+                     (format t "trap:     ~a~%" c)
+                     (format t "where:    ~a~%" (stack-wasm:frame-description frame))
+                     (format t "locals:   ~s~%" (stack-wasm:frame-locals frame))
+                     (format t "restarts: ~s~%" (mapcar #'restart-name (compute-restarts c)))
+                     (stack-wasm:redefine-fields (stack-wasm:frame-instance frame)
+                       "(func $avg (param $sum i32) (param $n i32) (result i32)
+                          (if (result i32) (i32.eqz (local.get $n))
+                            (then (i32.const 0))
+                            (else (i32.div_s (local.get $sum) (local.get $n)))))")
+                     (stack-wasm:restart-frame frame)))))
+  (stack-wasm:invoke *avg* "avg" '(10 0)))
+```
+
+```
+trap:     integer divide by zero: func 0 $avg, i32.div_s (body 2)
+where:    func 0 $avg, i32.div_s (body 2)
+locals:   (10 0)
+restarts: (WASM-PROTOCOL:RETRY-INSTRUCTION USE-VALUE WASM-PROTOCOL:RESTART-FRAME
+           WASM-PROTOCOL:RETURN-FROM-FRAME ABORT ABORT)
+=> (0)
+```
+
+The redefinition stays: `(stack-wasm:invoke *avg* "avg" '(10 2))` now gives `(5)`, and `'(10 0)` gives `(0)`.
+
+A smaller fix is `use-value`, which makes the trapped instruction return what you give it:
+
+```lisp
+(handler-bind ((stack-wasm:wasm-integer-divide-by-zero
+                 (lambda (c) (declare (ignore c)) (use-value '(-1)))))
+  (stack-wasm:invoke (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (func (export \"div\") (param i32 i32) (result i32)
+    (i32.div_s (local.get 0) (local.get 1))))"))
+                     "div" '(7 0)))
+;; => (-1)
+```
+
+## Call Lisp from WebAssembly
+
+A module imports functions by module and name. `make-host-function` wraps a Lisp function with its WebAssembly type; it returns its results as multiple values.
+
+```lisp
+(let* ((log (stack-wasm:make-host-function '((:i32) ())
+              (lambda (x) (format t "wasm says ~d~%" x) (values))))
+       (inst (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (import \"host\" \"log\" (func $log (param i32)))
+  (func (export \"count\") (param $n i32)
+    (loop $again
+      (call $log (local.get $n))
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br_if $again (local.get $n)))))")
+              :imports `(("host" . (("log" . ,log)))))))
+  (stack-wasm:invoke inst "count" '(3)))
+```
+
+```
+wasm says 3
+wasm says 2
+wasm says 1
+=> NIL
+```
+
+## Step through a call
+
+`:step t` stops before each instruction with a `wasm-stepped` condition. A handler looks at the frame and picks `step-into`, `step-over`, `step-out` or `continue`:
+
+```lisp
+(let ((inst (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (func $sq (param $x i32) (result i32)
+    (i32.mul (local.get $x) (local.get $x)))
+  (func (export \"main\") (param $n i32) (result i32)
+    (i32.add (call $sq (local.get $n)) (i32.const 1))))"))))
+  (handler-bind ((stack-wasm:wasm-stepped
+                   (lambda (c)
+                     (let ((frame (first (stack-wasm:call-frames (stack-wasm:wasm-stop-call c)))))
+                       (format t "~a  stack ~s~%" (stack-wasm:frame-description frame)
+                               (stack-wasm:frame-operands frame))
+                       (invoke-restart 'stack-wasm:step-into)))))
+    (stack-wasm:invoke inst "main" '(3) :step t)))
+```
+
+```
+func 1, local.get (body 0)  stack NIL
+func 1, call (body 1)  stack (3)
+func 0 $sq, local.get (body 0)  stack NIL
+func 0 $sq, local.get (body 1)  stack (3)
+func 0 $sq, i32.mul (body 2)  stack (3 3)
+func 1, i32.const (body 2)  stack (9)
+func 1, i32.add (body 3)  stack (9 1)
+=> (10)
+```
+
+Breakpoints (`add-breakpoint`) and `interrupt-call`, which stops a call running on another thread, end up in the same kind of stop.
+
+## Save an instance as `.wasm`
+
+A snapshot turns an idle instance into a plain module that holds its current state: globals at their values, memory as data. `write-wasm` saves it, and any runtime can load it.
+
+```lisp
+(let ((inst (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (global $count (mut i32) (i32.const 0))
+  (func (export \"bump\") (result i32)
+    (global.set $count (i32.add (global.get $count) (i32.const 1)))
+    (global.get $count)))"))))
+  (stack-wasm:invoke inst "bump" '())
+  (stack-wasm:invoke inst "bump" '())
+  (stack-wasm:write-wasm (stack-wasm:snapshot-instance inst) :stream #p"counter.wasm"))
+
+(stack-wasm:invoke (stack-wasm:instantiate (make-instance 'wasm-backend-lisp:lisp-engine)
+                                           (stack-wasm:read-wasm #p"counter.wasm"))
+                   "bump" '())
+;; => (3)
+```
+
+The saved `$count` starts at 2. Node gives the same: `exports.bump()` returns `3`, and `wasm-tools validate counter.wasm` passes.
+
+## WebAssembly 3.0 features
+
+The 3.0 features listed under Status run like everything else. Here an exception thrown two calls down is caught with `try_table`, and a tail call (`return_call`) adds up a million numbers in one frame:
+
+```lisp
+(let ((inst (stack-wasm:instantiate *e* (stack-wasm:read-wat "(module
+  (tag $too-big (param i32))
+  (func $check (param $x i32) (result i32)
+    (if (i32.gt_s (local.get $x) (i32.const 100))
+      (then (throw $too-big (local.get $x))))
+    (local.get $x))
+  (func (export \"safe\") (param $x i32) (result i32)
+    (block $caught (result i32)
+      (try_table (result i32) (catch $too-big $caught)
+        (call $check (local.get $x)))
+      (return))
+    (i32.const 100)
+    (i32.sub))
+  (func $sum (export \"sum\") (param $n i64) (param $acc i64) (result i64)
+    (if (result i64) (i64.eqz (local.get $n))
+      (then (local.get $acc))
+      (else (return_call $sum (i64.sub (local.get $n) (i64.const 1))
+                              (i64.add (local.get $acc) (local.get $n)))))))"))))
+  (list (stack-wasm:invoke inst "safe" '(5))
+        (stack-wasm:invoke inst "safe" '(500))
+        (stack-wasm:invoke inst "sum" '(1000000 0))))
+;; => ((5) (400) (500000500000))
+```
+
+An exception nobody catches reaches Lisp as a `wasm-exception` condition.
+
+## Reference
+
+The engine API is [wasm-protocol](https://github.com/egao1980/wasm-protocol#reference)'s; its README lists the functions, conditions and restarts. The full contract is the brief, [cl-stack `docs/capabilities/wasm.md`](https://github.com/egao1980/cl-stack/blob/main/docs/capabilities/wasm.md).
+
+| | |
+|---|---|
+| Class | `lisp-engine`, initargs `:fuel` and `:max-depth` (defaults for every call). |
+| Capabilities | `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
+| Restarts at a stop | `retry-instruction`, `use-value`, `restart-frame`, `return-from-frame`; also `continue` and `step-into` / `step-over` / `step-out` at a step or breakpoint. |
+| Stack | Its own frame stack: WebAssembly calls do not grow the Lisp stack. |
+| Threads | `call-frames` of a stopped call can be read from any thread; `interrupt-call` stops a call from another one. |
+
+## Tests
+
+```bash
+cl-repo test
+```
+
+runs `wasm-backend-lisp/tests`: the `wg-2.0` suite and the `wg-3.0` files for the features above, traps, numbers, the debugger and snapshots.
+
+Demos: [cl-stack-demos `harness/wasm`](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm) (the debugger, stepping, interrupts, saving a session that Node and Wasmtime load) and [`harness/micro`](https://github.com/egao1980/cl-stack-demos/tree/main/harness/micro) (the cl-stack-micro WAT mode).
 
 ## License
 

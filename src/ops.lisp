@@ -83,22 +83,35 @@
 (defop :call (run frame node)
   (call-extern run (aref (instance-funcs (act-instance frame)) (idx-n (arg node)))))
 
+(defop :return_call (run frame node)
+  (tail-call-extern run frame (aref (instance-funcs (act-instance frame)) (idx-n (arg node)))))
+
+(defun indirect-callee (run frame table-idx use)
+  "The callee of call_indirect / return_call_indirect: the table element at the
+popped index, checked against USE."
+  (let* ((instance (act-instance frame))
+         (table (aref (instance-tables instance) (idx-n table-idx)))
+         (elements (lisp-table-elements table))
+         (i (ux (pop-value run) (lisp-table-address-bits table))))
+    (when (>= i (length elements))
+      (trap 'wasm-undefined-element :element i))
+    (let ((callee (svref elements i)))
+      (when (eq callee :null)
+        (trap 'wasm-uninitialized-element :element i))
+      (multiple-value-bind (params results) (type-signature instance use)
+        (multiple-value-bind (have-params have-results) (callee-signature callee)
+          (unless (and (same-val-types-p params have-params)
+                       (same-val-types-p results have-results))
+            (trap 'wasm-indirect-call-type-mismatch))))
+      callee)))
+
 (defop :call_indirect (run frame node)
   (destructuring-bind (table-idx use) (instruction-args node)
-    (let* ((instance (act-instance frame))
-           (elements (lisp-table-elements (aref (instance-tables instance) (idx-n table-idx))))
-           (i (ux (pop-value run) (lisp-table-address-bits (aref (instance-tables instance) (idx-n table-idx))))))
-      (when (>= i (length elements))
-        (trap 'wasm-undefined-element :element i))
-      (let ((callee (svref elements i)))
-        (when (eq callee :null)
-          (trap 'wasm-uninitialized-element :element i))
-        (multiple-value-bind (params results) (type-signature instance use)
-          (multiple-value-bind (have-params have-results) (callee-signature callee)
-            (unless (and (same-val-types-p params have-params)
-                         (same-val-types-p results have-results))
-              (trap 'wasm-indirect-call-type-mismatch))))
-        (call-extern run callee)))))
+    (call-extern run (indirect-callee run frame table-idx use))))
+
+(defop :return_call_indirect (run frame node)
+  (destructuring-bind (table-idx use) (instruction-args node)
+    (tail-call-extern run frame (indirect-callee run frame table-idx use))))
 
 ;;; Parametric, variables, references
 

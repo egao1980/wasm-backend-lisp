@@ -284,3 +284,19 @@ CALL-FUNCTION with its arguments popped, results pushed (NIL)."
         (dolist (value (call-function callee args))
           (push-value run value))
         nil)))
+
+(defun tail-call-extern (run act callee)
+  "Tail-call the function extern CALLEE from ACT (the top frame). A cell of this
+engine replaces ACT: its arguments move down to ACT's, ACT goes, the callee's
+frame takes its place (same depth, same caller). A host function is called and
+ACT returns its results. Returns :JUMP."
+  (if (and (typep callee 'lisp-function)
+           (eq (instance-engine (cell-instance callee)) (run-engine run)))
+      (let ((depth (1- (run-depth run))))
+        (move-results run (act-argstart act) (cell-nparams callee))
+        (setf (svref (run-frames run) depth) nil
+              (run-depth run) depth)
+        (push-act run callee (act-entry-p act))
+        :jump)
+      (progn (call-extern run callee)
+        (branch run act (1- (length (act-labels act)))))))

@@ -7,8 +7,10 @@ brief: ../lane-cl-stack-wasm-3/docs/capabilities/wasm.md
 # WebAssembly 3.0, slice 6 in the interpreter (wasm-backend-lisp#12)
 
 Make `lisp-engine` run the brief's section "WebAssembly 3.0, slice 6: garbage
-collection" against wasm-protocol 0.13.0 (bump the `:depends-on` version;
-system version 0.9.0):
+collection" against wasm-protocol 0.14.0 (bump the `:depends-on` version;
+system version 0.9.0). Type identity, casts and linking use the protocol's
+canonical type identity (brief section "Canonical type identity"): no private
+type registry in the backend:
 
 - Types: struct, array and func types in rec groups, `sub` / `sub final`;
   canonical type identity by rec group (two modules defining the same group get

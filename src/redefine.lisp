@@ -106,7 +106,7 @@ active, dropped when declarative."
   (let ((old-module (instance-module instance))
         (merged module))
     (refuse-below-size instance old-module replaces)
-    (setf (instance-types instance) (type-space-vector merged))
+    (install-types instance merged)
     (flet ((old-of (field) (cdr (assoc field replaces :test #'eq))))
       (let ((funcs (instance-funcs instance)))
         (dolist (field fields)

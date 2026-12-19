@@ -7,10 +7,10 @@
    (breakpoints :initform (atomic-protocol:make-atomic-reference :value '())
                 :reader engine-breakpoint-list))
   (:documentation "The wasm-protocol engine of this system: an interpreter for
-WebAssembly 2.0 and the 3.0 slices shipped so far (SIMD and relaxed SIMD
-included), with its own frame stack and a live debugger (slice 5b). Initargs
-:max-depth and :fuel as wasm-engine. CALLS and BREAKPOINTS are atomic references
-to lists (atomic-protocol): other threads read them."))
+WebAssembly 2.0 and the 3.0 slices shipped so far (SIMD, relaxed SIMD and
+garbage collection included), with its own frame stack and a live debugger
+(slice 5b). Initargs :max-depth and :fuel as wasm-engine. CALLS and BREAKPOINTS
+are atomic references to lists (atomic-protocol): other threads read them."))
 
 (defmethod engine-capabilities ((engine lisp-engine))
   "Fuel, the debugger (#2) and snapshots (#3)."

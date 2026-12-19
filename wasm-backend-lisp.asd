@@ -3,7 +3,7 @@
   :description "WebAssembly interpreter in Common Lisp for wasm-protocol: live frames, traps as conditions with restarts, stepping, sessions saved as .wasm"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "wasm-protocol" "0.13.0") "atomic-protocol" "concurrency-protocol")
+  :depends-on ((:version "wasm-protocol" "0.14.0") "atomic-protocol" "concurrency-protocol")
   :pathname "src"
   :serial t
   :components ((:file "package")
@@ -12,6 +12,7 @@
                (:file "run")
                (:file "numbers")
                (:file "ops")
+               (:file "gc")
                (:file "simd")
                (:file "call")
                (:file "frames")

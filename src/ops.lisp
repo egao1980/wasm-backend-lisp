@@ -127,6 +127,23 @@ popped index, checked against USE."
 (defop :return_call_ref (run frame node)
   (tail-call-extern run frame (ref-callee run)))
 
+(defop :try_table (run frame node)
+  (multiple-value-bind (np nr) (block-arity frame node)
+    (enter-block run frame :block (instruction-body node) np nr)
+    (setf (label-catches (first (act-labels frame))) (arg node))
+    :jump))
+
+(defop :throw (run frame node)
+  (let* ((tag (aref (instance-tags (act-instance frame)) (idx-n (arg node))))
+         (n (length (func-type-params (extern-type tag)))))
+    (throw-object run (make-exception-object tag (pop-values run n)))))
+
+(defop :throw_ref (run frame node)
+  (let ((object (pop-value run)))
+    (when (eq object :null)
+      (trap 'wasm-null-reference))
+    (throw-object run object)))
+
 (defop :br_on_null (run frame node)
   (when (eq :null (peek-value run))
     (pop-value run)

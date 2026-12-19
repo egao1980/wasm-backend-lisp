@@ -40,7 +40,8 @@
               (grow-memory memory delta))))
         (vector-push-extend (make-instance 'lisp-memory
                                            :data (make-octets (* (limits-min limits) +page+))
-                                           :maximum (limits-max limits))
+                                           :maximum (limits-max limits)
+                                           :address-bits (address-bits limits))
                             (instance-memories instance)))))
 
 (defun redefine-table (instance new old module)
@@ -52,10 +53,10 @@
             (when (plusp delta)
               (grow-table table delta :null))))
         (vector-push-extend (make-instance 'lisp-table
-                                           :elements (make-array (limits-min limits)
-                                                                 :initial-element :null)
+                                           :elements (make-array (limits-min limits) :initial-element :null)
                                            :maximum (limits-max limits)
-                                           :ref-type (table-ref-type new))
+                                           :ref-type (table-ref-type new)
+                                           :address-bits (address-bits limits))
                             (instance-tables instance)))))
 
 (defun redefine-export (instance new old)

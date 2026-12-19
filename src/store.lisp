@@ -169,16 +169,26 @@ reach the body through the cell at call time (#2 redefines by CELL-INSTALL)."))
 
 ;;; Memories
 
+(defun address-bits (limits)
+  "64 for the limits of a 64-bit memory or table, else 32."
+  (if (eq (limits-address-type limits) :i64) 64 32))
+
+(defun bits-address-type (bits)
+  (if (= bits 64) :i64 :i32))
+
 (defclass lisp-memory (memory-extern)
   ((data :initarg :data :accessor lisp-memory-data)
-   (maximum :initarg :maximum :accessor lisp-memory-maximum)))
+   (maximum :initarg :maximum :accessor lisp-memory-maximum)
+   (address-bits :initarg :address-bits :initform 32 :reader lisp-memory-address-bits)))
 
 (defun grow-memory (memory delta)
   "Grow MEMORY by DELTA pages, new pages zero: the old size in pages, or NIL when
-the maximum (declared, else 65536) or the host refuses."
+the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
+64-bit one) or the host refuses."
   (let* ((old (floor (length (lisp-memory-data memory)) +page+))
-         (new (+ old delta)))
-    (when (and (<= new (min (or (lisp-memory-maximum memory) +max-pages+) +max-pages+))
+         (new (+ old delta))
+         (limit (if (= 64 (lisp-memory-address-bits memory)) (expt 2 48) +max-pages+)))
+    (when (and (<= new (min (or (lisp-memory-maximum memory) limit) limit))
                (< (* new +page+) array-dimension-limit))
       (unless (zerop delta)
         (let ((data (handler-case (make-octets (* new +page+))
@@ -191,7 +201,9 @@ the maximum (declared, else 65536) or the host refuses."
 
 (defmethod extern-type ((memory lisp-memory))
   (make-instance 'memory :limits (make-instance 'limits :minimum (memory-size memory)
-                                                        :maximum (lisp-memory-maximum memory))))
+                                                        :maximum (lisp-memory-maximum memory)
+                                                        :address-type (bits-address-type
+                                                                       (lisp-memory-address-bits memory)))))
 
 (defmethod memory-size ((memory lisp-memory))
   (floor (length (lisp-memory-data memory)) +page+))
@@ -211,13 +223,14 @@ the maximum (declared, else 65536) or the host refuses."
 (defclass lisp-table (table-extern)
   ((elements :initarg :elements :accessor lisp-table-elements)
    (maximum :initarg :maximum :accessor lisp-table-maximum)
-   (ref-type :initarg :ref-type :reader lisp-table-ref-type)))
+   (ref-type :initarg :ref-type :reader lisp-table-ref-type)
+   (address-bits :initarg :address-bits :initform 32 :reader lisp-table-address-bits)))
 
 (defun grow-table (table delta init)
   "Grow TABLE by DELTA elements set to INIT: the old size, or NIL."
   (let* ((old (length (lisp-table-elements table)))
          (new (+ old delta)))
-    (when (and (<= new (or (lisp-table-maximum table) (1- (expt 2 32))))
+    (when (and (<= new (or (lisp-table-maximum table) (1- (expt 2 (lisp-table-address-bits table)))))
                (< new array-dimension-limit))
       (unless (zerop delta)
         (let ((elements (handler-case (make-array new :initial-element init)
@@ -230,7 +243,9 @@ the maximum (declared, else 65536) or the host refuses."
 
 (defmethod extern-type ((table lisp-table))
   (make-instance 'table :limits (make-instance 'limits :minimum (table-size table)
-                                                       :maximum (lisp-table-maximum table))
+                                                       :maximum (lisp-table-maximum table)
+                                                       :address-type (bits-address-type
+                                                                      (lisp-table-address-bits table)))
                         :ref-type (lisp-table-ref-type table)))
 
 (defmethod table-size ((table lisp-table))

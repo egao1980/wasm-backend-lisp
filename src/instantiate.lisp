@@ -20,20 +20,20 @@
               stack)))))
 
 (defun init-table (instance segment n)
-  (let* ((elements (lisp-table-elements
-                    (aref (instance-tables instance) (idx-n (elem-table segment)))))
+  (let* ((table (aref (instance-tables instance) (idx-n (elem-table segment))))
+         (elements (lisp-table-elements table))
          (items (svref (instance-elems instance) n))
-         (d (ux (eval-const instance (elem-offset segment)) 32)))
+         (d (ux (eval-const instance (elem-offset segment)) (lisp-table-address-bits table))))
     (when (> (+ d (length items)) (length elements))
       (error 'wasm-table-out-of-bounds :instance instance :field segment
                                        :index (make-idx n :name (elem-name segment))))
     (replace elements items :start1 d)))
 
 (defun init-memory (instance segment n)
-  (let* ((data (lisp-memory-data
-                (aref (instance-memories instance) (idx-n (data-memory segment)))))
+  (let* ((memory (aref (instance-memories instance) (idx-n (data-memory segment))))
+         (data (lisp-memory-data memory))
          (octets (svref (instance-datas instance) n))
-         (d (ux (eval-const instance (data-offset segment)) 32)))
+         (d (ux (eval-const instance (data-offset segment)) (lisp-memory-address-bits memory))))
     (when (> (+ d (length octets)) (length data))
       (error 'wasm-memory-out-of-bounds :instance instance :field segment
                                         :index (make-idx n :name (data-name segment))))
@@ -61,16 +61,17 @@
     (dolist (table (module-tables module))
       (let ((limits (table-limits table)))
         (vector-push-extend (make-instance 'lisp-table
-                                           :elements (make-array (limits-min limits)
-                                                                 :initial-element :null)
+                                           :elements (make-array (limits-min limits) :initial-element :null)
                                            :maximum (limits-max limits)
-                                           :ref-type (table-ref-type table))
+                                           :ref-type (table-ref-type table)
+                                           :address-bits (address-bits limits))
                             (instance-tables instance))))
     (dolist (memory (module-memories module))
       (let ((limits (memory-limits memory)))
         (vector-push-extend (make-instance 'lisp-memory
                                            :data (make-octets (* (limits-min limits) +page+))
-                                           :maximum (limits-max limits))
+                                           :maximum (limits-max limits)
+                                           :address-bits (address-bits limits))
                             (instance-memories instance))))
     (setf (instance-export-list instance)
           (mapcar (lambda (export)

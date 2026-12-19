@@ -1,9 +1,9 @@
 (defsystem "wasm-backend-lisp"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "WebAssembly interpreter in Common Lisp for wasm-protocol: live frames, traps as conditions with restarts, stepping, sessions saved as .wasm"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "wasm-protocol" "0.5.0"))
+  :depends-on ((:version "wasm-protocol" "0.5.0") "atomic-protocol" "concurrency-protocol")
   :pathname "src"
   :serial t
   :components ((:file "package")
@@ -12,6 +12,10 @@
                (:file "run")
                (:file "numbers")
                (:file "ops")
+               (:file "call")
+               (:file "frames")
+               (:file "debug")
+               (:file "redefine")
                (:file "instantiate"))
   :in-order-to ((test-op (test-op "wasm-backend-lisp/tests"))))
 

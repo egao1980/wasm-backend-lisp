@@ -72,49 +72,13 @@ NIL is the empty type. An index wins over inline params, as in validation."
   (and (= (length a) (length b))
        (every (lambda (x y) (eq (val-type-key x) (val-type-key y))) a b)))
 
-(defun module-type-space (module)
-  "The type index space of MODULE, a simple-vector of (params . results): the type
-definitions, then the implicit types the text format adds for inline type uses
-that match none, in field order (function imports and functions, their block
-types with params or several results, call_indirect)."
-  (let ((types (make-array 8 :adjustable t :fill-pointer 0)))
-    (dolist (def (module-types module))
-      (let ((sig (type-def-type def)))
-        (vector-push-extend (cons (mapcar #'cdr (func-type-params sig)) (func-type-results sig))
-                            types)))
-    (labels ((visit-use (use)
-               (when (and use (null (type-use-index use)))
-                 (let ((params (mapcar #'cdr (type-use-params use)))
-                       (results (type-use-results use)))
-                   (unless (find-if (lambda (entry)
-                                      (and (same-val-types-p (car entry) params)
-                                           (same-val-types-p (cdr entry) results)))
-                                    types)
-                     (vector-push-extend (cons params results) types)))))
-             (visit-block-type (use)
-               (unless (or (null use)
-                           (and (null (type-use-index use))
-                                (null (type-use-params use))
-                                (<= (length (type-use-results use)) 1)))
-                 (visit-use use)))
-             (visit-body (instructions)
-               (dolist (node instructions)
-                 (case (instruction-op node)
-                   ((:block :loop :if)
-                    (visit-block-type (instruction-block-type node))
-                    (visit-body (instruction-body node))
-                    (visit-body (instruction-else node)))
-                   (:call_indirect (visit-use (second (instruction-args node))))))))
-      (dolist (field (module-fields module))
-        (typecase field
-          (wasm-import
-           (when (eq (import-kind field) :func)
-             (let ((desc (import-desc field)))
-               (visit-use (if (typep desc 'func) (func-type-use desc) desc)))))
-          (func
-           (visit-use (func-type-use field))
-           (visit-body (func-body field))))))
-    (coerce types 'simple-vector)))
+(defun type-space-vector (module)
+  "The type index space of MODULE (wasm-protocol:module-type-space) as a
+simple-vector of (params . results) val-type lists, the form the run uses."
+  (map 'simple-vector
+       (lambda (type)
+         (cons (mapcar #'cdr (func-type-params type)) (func-type-results type)))
+       (module-type-space module)))
 
 ;;; Function cells
 
@@ -176,7 +140,7 @@ reach the body through the cell at call time (#2 redefines by CELL-INSTALL)."))
 
 (defclass lisp-memory (memory-extern)
   ((data :initarg :data :accessor lisp-memory-data)
-   (maximum :initarg :maximum :reader lisp-memory-maximum)))
+   (maximum :initarg :maximum :accessor lisp-memory-maximum)))
 
 (defun grow-memory (memory delta)
   "Grow MEMORY by DELTA pages, new pages zero: the old size in pages, or NIL when
@@ -215,7 +179,7 @@ the maximum (declared, else 65536) or the host refuses."
 
 (defclass lisp-table (table-extern)
   ((elements :initarg :elements :accessor lisp-table-elements)
-   (maximum :initarg :maximum :reader lisp-table-maximum)
+   (maximum :initarg :maximum :accessor lisp-table-maximum)
    (ref-type :initarg :ref-type :reader lisp-table-ref-type)))
 
 (defun grow-table (table delta init)

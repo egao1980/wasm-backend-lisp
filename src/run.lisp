@@ -1,12 +1,14 @@
 (in-package #:wasm-backend-lisp)
 
 ;;; The running state and the one interpreter loop. A running call is plain data:
-;;; a RUN (one per outermost call on a thread, in *RUN*) holds a vector of FRAMEs
-;;; and one operand stack; a frame holds its cell, locals, the operand height
-;;; below its own values, and its open LABELs, innermost first. A label walks one
-;;; instruction list of the model: REST is the tail at POS, and while a block,
-;;; loop, if or call runs, the label stays on that node. Wasm calls and blocks
-;;; never recurse on the Lisp stack.
+;;; a RUN (one per outermost call on a thread, in *RUN*) holds a vector of
+;;; ACTIVATIONs (frames) and one operand stack; an activation holds its cell,
+;;; locals, its arguments' place on the stack, the operand height below its own
+;;; values, and its open LABELs, innermost first. A label walks one instruction
+;;; list of the model: REST is the tail at POS, and while a block, loop, if or
+;;; call runs, the label stays on that node. Wasm calls and blocks never recurse
+;;; on the Lisp stack. Each EXECUTE owns the frames from its entry frame up and
+;;; catches the actions restarts throw (debug.lisp, call.lisp).
 
 (defvar *run* nil
   "The run of the wasm call running on this thread, or NIL.")
@@ -21,14 +23,36 @@ REST the tail at POS, HEIGHT the operand height a branch keeps, ARITY the values
 a branch carries."
   kind code rest (pos 0 :type fixnum) (height 0 :type fixnum) (arity 0 :type fixnum))
 
-(defstruct (frame (:constructor make-frame (cell instance locals base labels entry-p)))
-  "A wasm frame. ENTRY-P: pushed by a call from Lisp (no wasm caller to advance)."
-  cell instance locals (base 0 :type fixnum) labels entry-p)
+(defstruct (activation (:conc-name act-)
+                       (:constructor make-act (cell instance func locals argstart base labels
+                                                    entry-p nresults)))
+  "A wasm frame (one activation of a function). FUNC: the func node it entered
+with. Its arguments stay on the operand stack at [ARGSTART, BASE) while it is
+live (restart-frame reads them there); its own operands start at BASE; its
+results go to ARGSTART. ENTRY-P: pushed by a call from Lisp (no wasm caller to
+advance). VIEW: its lisp-frame, made on first CALL-FRAMES. EVAL-P: pushed by
+ENGINE-EVAL-IN-FRAME (not listed as a frame)."
+  cell instance func locals
+  (argstart 0 :type fixnum)
+  (base 0 :type fixnum)
+  labels entry-p
+  (nresults 0 :type fixnum)
+  (view nil)
+  (eval-p nil))
 
-(defstruct (run (:constructor make-run (engine fuel max-depth)))
+(defstruct (run (:constructor make-run (engine reserve max-depth)))
   "A running call and its nested calls: frames (DEPTH of them), the operand stack
-(SP values), fuel left (NIL: no bound) and the depth bound."
-  engine fuel max-depth
+(SP values), the depth bound. Fuel left is RESERVE + COUNTDOWN (RESERVE NIL: no
+bound). The loop decrements COUNTDOWN per instruction and calls ATTEND when it
+is not positive: that is the one check of a plain run. ISP: the operand height
+before the current instruction. STEP: NIL, :into, (:over . index) or (:out .
+index). OWNERS: ((stop . catch-tag) ...), one per EXECUTE, innermost first.
+CALL: the lisp-call of this run."
+  engine call max-depth reserve
+  (countdown 0 :type fixnum)
+  (isp 0 :type fixnum)
+  (step nil)
+  (owners '())
   (frames (make-array 64 :initial-element nil) :type simple-vector)
   (depth 0 :type fixnum)
   (stack (make-array 256 :initial-element nil) :type simple-vector)
@@ -39,7 +63,7 @@ a branch carries."
     (replace new vector)
     new))
 
-(declaim (inline push-value pop-value peek-value top-frame advance))
+(declaim (inline push-value pop-value peek-value top-act advance))
 
 (defun push-value (run value)
   (let ((sp (run-sp run)))
@@ -64,7 +88,7 @@ a branch carries."
     (setf (run-sp run) start)
     (loop for i from start below sp collect (svref (run-stack run) i))))
 
-(defun top-frame (run)
+(defun top-act (run)
   (svref (run-frames run) (1- (run-depth run))))
 
 (defun advance (label)
@@ -73,36 +97,47 @@ a branch carries."
 
 ;;; Traps
 
-(defun frame-path (frame)
-  "The path of FRAME's current instruction: (:body 2 :else 3)."
-  (cons :body (loop for label in (reverse (frame-labels frame))
+(defun label-path (labels)
+  "The path of the current instruction of a frame with LABELS: (:body 2 :else 3)."
+  (cons :body (loop for label in (reverse labels)
                     append (if (eq (label-kind label) :else)
                                (list :else (label-pos label))
                                (list (label-pos label))))))
 
 (defun trap (class &rest initargs)
   "Signal the trap CLASS at the current instruction of the running call, with
-every frame in place. INITARGS: more initargs (:element)."
-  (let* ((frame (top-frame *run*))
-         (cell (frame-cell frame)))
-    (apply #'error class
-           :instance (frame-instance frame)
-           :field (cell-func cell)
-           :index (cell-idx cell)
-           :instruction (car (label-rest (first (frame-labels frame))))
-           :path (frame-path frame)
-           initargs)))
+every frame in place and the instruction's operands back on the stack (handlers
+pop before they trap and push nothing before). INITARGS: more initargs
+(:element). Restarts: retry-instruction, use-value (not for unreachable, fuel
+exhausted, interrupted); the frame restarts come from the outermost call."
+  (let* ((run *run*)
+         (act (top-act run))
+         (labels (act-labels act))
+         (node (car (label-rest (first labels))))
+         (tag (cdr (first (run-owners run)))))
+    (setf (run-sp run) (run-isp run))
+    (signal-trap run act node tag
+                 (apply #'make-condition class
+                        :call (run-call run)
+                        :instance (act-instance act)
+                        :field (act-func act)
+                        :index (cell-idx (act-cell act))
+                        :instruction node
+                        :path (label-path labels)
+                        initargs))))
 
 ;;; Frames
 
-(defun push-frame (run cell entry-p)
-  "Push a frame running CELL, its arguments taken from the operand stack. Over the
-depth bound: wasm-call-stack-exhausted at the caller's call, or, for an entry
-frame, naming the callee."
+(defun push-act (run cell entry-p)
+  "Push a frame running CELL, its arguments taken from the operand stack (they
+stay there, below the frame's base). Over the depth bound:
+wasm-call-stack-exhausted at the caller's call, or, for an entry frame, naming
+the callee."
   (let ((depth (run-depth run)))
     (when (>= depth (run-max-depth run))
       (if entry-p
-          (error 'wasm-call-stack-exhausted :instance (cell-instance cell)
+          (error 'wasm-call-stack-exhausted :call (run-call run)
+                                            :instance (cell-instance cell)
                                             :field (cell-func cell)
                                             :index (cell-idx cell))
           (trap 'wasm-call-stack-exhausted)))
@@ -110,17 +145,17 @@ frame, naming the callee."
            (template (cell-locals cell))
            (locals (make-array (+ np (length template))))
            (sp (run-sp run))
-           (base (- sp np))
-           (body (func-body (cell-func cell))))
-      (replace locals (run-stack run) :start2 base :end2 sp)
+           (argstart (- sp np))
+           (func (cell-func cell))
+           (nresults (cell-nresults cell)))
+      (replace locals (run-stack run) :start2 argstart :end2 sp)
       (replace locals template :start1 np)
-      (setf (run-sp run) base)
       (when (= depth (length (run-frames run)))
         (setf (run-frames run) (grow-vector (run-frames run))))
       (setf (svref (run-frames run) depth)
-            (make-frame cell (cell-instance cell) locals base
-                        (list (make-label :body body base (cell-nresults cell)))
-                        entry-p)
+            (make-act cell (cell-instance cell) func locals argstart sp
+                      (list (make-label :body (func-body func) argstart nresults))
+                      entry-p nresults)
             (run-depth run) (1+ depth)))))
 
 (defun move-results (run height n)
@@ -131,39 +166,40 @@ frame, naming the callee."
       (replace stack stack :start1 height :start2 (- sp n) :end2 sp)
       (setf (run-sp run) (+ height n)))))
 
-(defun return-from-frame (run frame)
-  "Pop FRAME (the top one) leaving its results; the caller goes past its call."
-  (move-results run (frame-base frame) (cell-nresults (frame-cell frame)))
+(defun pop-act (run act)
+  "Pop ACT (the top one) leaving its results where its arguments were; the caller
+goes past its call."
+  (move-results run (act-argstart act) (act-nresults act))
   (let ((depth (1- (run-depth run))))
     (setf (svref (run-frames run) depth) nil
           (run-depth run) depth)
-    (unless (frame-entry-p frame)
-      (advance (first (frame-labels (top-frame run)))))))
+    (unless (act-entry-p act)
+      (advance (first (act-labels (top-act run)))))))
 
-(defun branch (run frame depth)
-  "Branch to label DEPTH (0 innermost) of FRAME. Returns :JUMP."
-  (let* ((labels (nthcdr depth (frame-labels frame)))
+(defun branch (run act depth)
+  "Branch to label DEPTH (0 innermost) of ACT. Returns :JUMP."
+  (let* ((labels (nthcdr depth (act-labels act)))
          (target (first labels)))
     (move-results run (label-height target) (label-arity target))
     (case (label-kind target)
       (:loop
-       (setf (frame-labels frame) labels
+       (setf (act-labels act) labels
              (label-rest target) (label-code target)
              (label-pos target) 0))
       (:body
-       (setf (frame-labels frame) labels)
-       (return-from-frame run frame))
+       (setf (act-labels act) labels)
+       (pop-act run act))
       (t
-       (setf (frame-labels frame) (rest labels))
-       (advance (first (frame-labels frame)))))
+       (setf (act-labels act) (rest labels))
+       (advance (first (act-labels act)))))
     :jump))
 
-(defun end-label (run frame label)
-  "LABEL ran to its end: close it (free of fuel)."
-  (pop (frame-labels frame))
+(defun end-label (run act label)
+  "LABEL ran to its end: close it (free of fuel; not an instruction)."
+  (pop (act-labels act))
   (if (eq (label-kind label) :body)
-      (return-from-frame run frame)
-      (advance (first (frame-labels frame)))))
+      (pop-act run act)
+      (advance (first (act-labels act)))))
 
 ;;; The loop
 
@@ -171,25 +207,48 @@ frame, naming the callee."
   (or (gethash op *ops*)
       (error "wasm-backend-lisp: no handler for instruction ~(~A~)" op)))
 
-(defun execute (run stop)
-  "Run RUN's frames until only STOP of them are left. The only interpreter loop."
+(defconstant +chunk+ 4096
+  "Instructions a plain run goes between two ATTENDs: the latest an interrupt or a
+breakpoint added from another thread is seen.")
+
+(defun interpret (run stop)
+  "Run RUN's frames until only STOP of them are left. The only interpreter loop:
+one countdown check per instruction (fuel, interrupt, breakpoints, stepping)."
+  (declare (type run run) (type fixnum stop))
   (loop
     (when (<= (run-depth run) stop)
-      (return))
-    (let* ((frame (top-frame run))
-           (label (first (frame-labels frame)))
+      (return nil))
+    (let* ((act (top-act run))
+           (label (first (act-labels act)))
            (rest (label-rest label)))
       (if (null rest)
-          (end-label run frame label)
+          (end-label run act label)
           (let ((node (car rest))
-                (fuel (run-fuel run)))
-            (when fuel
-              (when (<= fuel 0)
-                (trap 'wasm-fuel-exhausted))
-              (setf (run-fuel run) (1- fuel)))
+                (n (run-countdown run)))
+            (declare (type fixnum n))
+            (setf (run-isp run) (run-sp run))
+            (when (<= n 0)
+              (attend run act label node)
+              (setf n (run-countdown run)
+                    (run-isp run) (run-sp run)))
+            (setf (run-countdown run) (1- n))
             (unless (eq :jump (funcall (the function (op-handler (instruction-op node)))
-                                       run frame node))
+                                       run act node))
               (advance label)))))))
+
+(defun execute (run stop)
+  "Run RUN's frames until only STOP of them are left. Owns the frames from STOP
+up: a restart for one of them throws to this EXECUTE's tag with an action."
+  (let ((tag (list stop)))
+    (push (cons stop tag) (run-owners run))
+    (unwind-protect
+         (loop
+           (let ((action (catch tag
+                           (interpret run stop))))
+             (if action
+                 (apply-action run action)
+                 (return))))
+      (pop (run-owners run)))))
 
 (defun unwind-run (run depth sp)
   (loop for i from depth below (run-depth run)
@@ -197,7 +256,7 @@ frame, naming the callee."
   (setf (run-depth run) depth
         (run-sp run) sp))
 
-(defun run-call (run cell args)
+(defun call-in-run (run cell args)
   "Run CELL with ARGS on top of RUN's frames; its results as a list. On any exit
 RUN is left with the frames and operands it had."
   (let ((stop (run-depth run))
@@ -207,24 +266,12 @@ RUN is left with the frames and operands it had."
          (progn
            (dolist (arg args)
              (push-value run arg))
-           (push-frame run cell t)
+           (push-act run cell t)
            (execute run stop)
            (prog1 (pop-values run (cell-nresults cell))
              (setf done t)))
       (unless done
         (unwind-run run stop sp)))))
-
-(defmethod call-function ((cell lisp-function) args &key fuel max-depth)
-  "Call CELL. On a thread already running a call of the same engine, the call joins
-it (its depth and fuel; FUEL and MAX-DEPTH ignored); else a new run starts."
-  (let ((engine (instance-engine (cell-instance cell)))
-        (run *run*))
-    (if (and run (eq (run-engine run) engine))
-        (run-call run cell args)
-        (let ((*run* (make-run engine
-                               (or fuel (engine-fuel engine))
-                               (or max-depth (engine-max-depth engine)))))
-          (run-call *run* cell args)))))
 
 (defun call-extern (run callee)
   "Call the function extern CALLEE from the running frame: a cell of this engine
@@ -232,7 +279,7 @@ pushes a frame (:JUMP); anything else (a host function) is called through
 CALL-FUNCTION with its arguments popped, results pushed (NIL)."
   (if (and (typep callee 'lisp-function)
            (eq (instance-engine (cell-instance callee)) (run-engine run)))
-      (progn (push-frame run callee nil) :jump)
+      (progn (push-act run callee nil) :jump)
       (let ((args (pop-values run (length (func-type-params (extern-type callee))))))
         (dolist (value (call-function callee args))
           (push-value run value))

@@ -43,7 +43,7 @@
   (let ((instance (make-instance 'lisp-instance :engine engine :module module))
         (elems (module-elems module))
         (datas (module-datas module)))
-    (setf (instance-types instance) (module-type-space module))
+    (setf (instance-types instance) (type-space-vector module))
     (loop for import in (module-imports module)
           for extern in externs
           do (vector-push-extend extern (index-space instance (import-kind import))))

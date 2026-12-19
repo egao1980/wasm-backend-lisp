@@ -41,12 +41,12 @@
 (defun block-arity (frame node)
   "Values: param and result counts of the block type of NODE."
   (multiple-value-bind (params results)
-      (type-signature (frame-instance frame) (instruction-block-type node))
+      (type-signature (act-instance frame) (instruction-block-type node))
     (values (length params) (length results))))
 
 (defun enter-block (run frame kind code nparams nresults)
   (push (make-label kind code (- (run-sp run) nparams) (if (eq kind :loop) nparams nresults))
-        (frame-labels frame))
+        (act-labels frame))
   :jump)
 
 (defop :block (run frame node)
@@ -78,14 +78,14 @@
     (branch run frame (idx-n (if (< i n) (nth i labels) (nth n labels))))))
 
 (defop :return (run frame node)
-  (branch run frame (1- (length (frame-labels frame)))))
+  (branch run frame (1- (length (act-labels frame)))))
 
 (defop :call (run frame node)
-  (call-extern run (aref (instance-funcs (frame-instance frame)) (idx-n (arg node)))))
+  (call-extern run (aref (instance-funcs (act-instance frame)) (idx-n (arg node)))))
 
 (defop :call_indirect (run frame node)
   (destructuring-bind (table-idx use) (instruction-args node)
-    (let* ((instance (frame-instance frame))
+    (let* ((instance (act-instance frame))
            (elements (lisp-table-elements (aref (instance-tables instance) (idx-n table-idx))))
            (i (ux (pop-value run) 32)))
       (when (>= i (length elements))
@@ -114,19 +114,19 @@
     nil))
 
 (defop :local.get (run frame node)
-  (push-value run (svref (frame-locals frame) (idx-n (arg node))))
+  (push-value run (svref (act-locals frame) (idx-n (arg node))))
   nil)
 
 (defop :local.set (run frame node)
-  (setf (svref (frame-locals frame) (idx-n (arg node))) (pop-value run))
+  (setf (svref (act-locals frame) (idx-n (arg node))) (pop-value run))
   nil)
 
 (defop :local.tee (run frame node)
-  (setf (svref (frame-locals frame) (idx-n (arg node))) (peek-value run))
+  (setf (svref (act-locals frame) (idx-n (arg node))) (peek-value run))
   nil)
 
 (defun frame-global (frame node)
-  (aref (instance-globals (frame-instance frame)) (idx-n (arg node))))
+  (aref (instance-globals (act-instance frame)) (idx-n (arg node))))
 
 (defop :global.get (run frame node)
   (let ((global (frame-global frame node)))
@@ -152,7 +152,7 @@
   nil)
 
 (defop :ref.func (run frame node)
-  (push-value run (aref (instance-funcs (frame-instance frame)) (idx-n (arg node))))
+  (push-value run (aref (instance-funcs (act-instance frame)) (idx-n (arg node))))
   nil)
 
 ;;; Constants
@@ -176,10 +176,10 @@
 ;;; Memory
 
 (defun frame-memory (frame idx)
-  (aref (instance-memories (frame-instance frame)) (idx-n idx)))
+  (aref (instance-memories (act-instance frame)) (idx-n idx)))
 
 (defun frame-table (frame idx)
-  (aref (instance-tables (frame-instance frame)) (idx-n idx)))
+  (aref (instance-tables (act-instance frame)) (idx-n idx)))
 
 (defun effective-address (data memarg address width)
   (let ((ea (+ (ux address 32) (memarg-offset memarg))))
@@ -261,7 +261,7 @@
 (defop :memory.init (run frame node)
   (destructuring-bind (memory-idx data-idx) (instruction-args node)
     (let* ((data (lisp-memory-data (frame-memory frame memory-idx)))
-           (segment (svref (instance-datas (frame-instance frame)) (idx-n data-idx)))
+           (segment (svref (instance-datas (act-instance frame)) (idx-n data-idx)))
            (n (ux (pop-value run) 32))
            (s (ux (pop-value run) 32))
            (d (ux (pop-value run) 32)))
@@ -271,7 +271,7 @@
       nil)))
 
 (defop :data.drop (run frame node)
-  (setf (svref (instance-datas (frame-instance frame)) (idx-n (arg node))) (make-octets 0))
+  (setf (svref (instance-datas (act-instance frame)) (idx-n (arg node))) (make-octets 0))
   nil)
 
 ;;; Tables
@@ -328,7 +328,7 @@
 (defop :table.init (run frame node)
   (destructuring-bind (table-idx elem-idx) (instruction-args node)
     (let* ((elements (lisp-table-elements (frame-table frame table-idx)))
-           (segment (svref (instance-elems (frame-instance frame)) (idx-n elem-idx)))
+           (segment (svref (instance-elems (act-instance frame)) (idx-n elem-idx)))
            (n (ux (pop-value run) 32))
            (s (ux (pop-value run) 32))
            (d (ux (pop-value run) 32)))
@@ -338,7 +338,7 @@
       nil)))
 
 (defop :elem.drop (run frame node)
-  (setf (svref (instance-elems (frame-instance frame)) (idx-n (arg node))) #())
+  (setf (svref (instance-elems (act-instance frame)) (idx-n (arg node))) #())
   nil)
 
 ;;; Numeric

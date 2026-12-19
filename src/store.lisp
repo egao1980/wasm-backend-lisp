@@ -26,6 +26,7 @@
    (tables :initform (space-vector) :reader instance-tables)
    (memories :initform (space-vector) :reader instance-memories)
    (globals :initform (space-vector) :reader instance-globals)
+   (tags :initform (space-vector) :reader instance-tags)
    (types :initform #() :accessor instance-types)
    (elems :initform #() :accessor instance-elems)
    (datas :initform #() :accessor instance-datas)
@@ -69,7 +70,8 @@ or it is a declarative element segment. Passive segments, empty ones too, are no
     (:func (instance-funcs instance))
     (:table (instance-tables instance))
     (:memory (instance-memories instance))
-    (:global (instance-globals instance))))
+    (:global (instance-globals instance))
+    (:tag (instance-tags instance))))
 
 (defmethod instance-exports ((instance lisp-instance))
   (instance-export-list instance))
@@ -167,6 +169,12 @@ reach the body through the cell at call time (#2 redefines by CELL-INSTALL)."))
         (values (mapcar #'cdr (func-type-params type)) (func-type-results type)))))
 
 ;;; Globals
+
+;;; Tags
+
+(defun make-tag (instance tag)
+  "A fresh tag-extern for the tag field TAG of INSTANCE (its params, its $name)."
+  (make-host-tag (type-signature instance (tag-type-use tag)) :name (tag-name tag)))
 
 (defclass lisp-global (global-extern)
   ((val-type :initarg :val-type :reader lisp-global-val-type)

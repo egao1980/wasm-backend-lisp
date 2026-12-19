@@ -14,7 +14,8 @@
                      (:func (module-funcs module))
                      (:global (module-globals module))
                      (:memory (module-memories module))
-                     (:table (module-tables module))))))
+                     (:table (module-tables module))
+                     (:tag (module-tags module))))))
 
 (defun refuse-below-size (instance module replaces)
   (loop for (new . old) in replaces
@@ -132,6 +133,8 @@ active, dropped when declarative."
                                                       :value value)
                                        (instance-globals instance)))))
             (table (redefine-table instance field old old-module))
+            (tag (unless old
+                   (vector-push-extend (make-tag instance field) (instance-tags instance))))
             (memory (redefine-memory instance field old old-module)))))
       (dolist (field fields)
         (when (typep field 'wasm-export)

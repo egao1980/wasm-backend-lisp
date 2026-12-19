@@ -115,17 +115,20 @@ the body its cell holds now. Fuel is not refunded."
       (advance (first (act-labels (top-act run)))))))
 
 (defun apply-action (run action)
-  "Carry out ACTION, thrown to the EXECUTE owning its frame by a restart."
-  (destructuring-bind (kind &optional a b) action
-    (ecase kind
-      (:retry)
-      (:use-value
-       (decf (run-sp run) a)
-       (dolist (value b)
-         (push-value run value))
-       (advance (first (act-labels (top-act run)))))
-      (:restart (restart-act run a))
-      (:return (return-act run a b))))
+  "Carry out ACTION, thrown to the EXECUTE owning its frame by a restart or by a
+throw caught below a host function (:catch)."
+  (if (eq (first action) :catch)
+      (apply #'catch-exception run (rest action))
+      (destructuring-bind (kind &optional a b) action
+        (ecase kind
+          (:retry)
+          (:use-value
+           (decf (run-sp run) a)
+           (dolist (value b)
+             (push-value run value))
+           (advance (first (act-labels (top-act run)))))
+          (:restart (restart-act run a))
+          (:return (return-act run a b)))))
   (rearm run))
 
 ;;; Calls from Lisp

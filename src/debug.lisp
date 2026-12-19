@@ -39,8 +39,7 @@ action to TAG, the EXECUTE running ACT."
                      :test-function
                      (lambda (c)
                        (and (mine c)
-                            (not (typep condition '(or wasm-unreachable wasm-fuel-exhausted
-                                                    wasm-interrupted)))))
+                            (not (typep condition '(or wasm-unreachable wasm-fuel-exhausted wasm-interrupted wasm-exception)))))
                      :report-function
                      (lambda (s) (write-string "Skip the instruction, VALUES its results." s))
                      :interactive-function

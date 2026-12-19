@@ -52,6 +52,8 @@
         (vector-push-extend (cell-install (make-instance 'lisp-function :instance instance)
                                           func (fill-pointer funcs))
                             funcs)))
+    (dolist (tag (module-tags module))
+      (vector-push-extend (make-tag instance tag) (instance-tags instance)))
     (dolist (global (module-globals module))
       (vector-push-extend (make-instance 'lisp-global
                                          :val-type (global-val-type global)

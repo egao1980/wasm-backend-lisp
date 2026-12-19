@@ -20,8 +20,10 @@
 (defstruct (label (:constructor make-label (kind code height arity &aux (rest code))))
   "An open block: KIND :body :block :loop :if or :else, CODE its instruction list,
 REST the tail at POS, HEIGHT the operand height a branch keeps, ARITY the values
-a branch carries."
-  kind code rest (pos 0 :type fixnum) (height 0 :type fixnum) (arity 0 :type fixnum))
+a branch carries. CATCHES: a try_table's catch clauses (a try_table is a :block
+with them), else NIL."
+  kind code rest (pos 0 :type fixnum) (height 0 :type fixnum) (arity 0 :type fixnum)
+  (catches nil))
 
 (defstruct (activation (:conc-name act-)
                        (:constructor make-act (cell instance func locals argstart base labels
@@ -273,17 +275,81 @@ RUN is left with the frames and operands it had."
       (unless done
         (unwind-run run stop sp)))))
 
+;;; Exceptions (3.0): a throw searches the open try_tables of the run's frames,
+;;; innermost first, down to an eval-in-frame activation; only a throw pays for
+;;; it. A catch in a frame of the running EXECUTE unwinds in place; one further
+;;; down (below a host function) throws a :catch action to its owner, as frame
+;;; restarts do. No catch: wasm-exception at the throw site, as a trap.
+
+(defun catch-matches-p (clause act tag)
+  (case (first clause)
+    ((:catch :catch_ref)
+     (eq tag (aref (instance-tags (act-instance act)) (idx-n (second clause)))))
+    (t t)))
+
+(defun find-catch (run object)
+  "Values: the frame index, the try_table label and the catch clause that catch
+OBJECT (an exception-object), or NIL."
+  (let ((tag (exception-object-tag object)))
+    (loop for index from (1- (run-depth run)) downto 0
+          for act = (svref (run-frames run) index)
+          do (dolist (label (act-labels act))
+               (dolist (clause (label-catches label))
+                 (when (catch-matches-p clause act tag)
+                   (return-from find-catch (values index label clause)))))
+             (when (act-eval-p act)
+               (return nil)))))
+
+(defun catch-exception (run index label clause object)
+  "Unwind to the try_table LABEL of the frame at INDEX and branch to CLAUSE's
+label with OBJECT's payload (and OBJECT for the _ref kinds). Returns :JUMP."
+  (let ((act (svref (run-frames run) index)))
+    (unwind-run run (1+ index) (label-height label))
+    (setf (act-labels act) (rest (member label (act-labels act) :test #'eq)))
+    (when (member (first clause) '(:catch :catch_ref))
+      (dolist (value (exception-object-values object))
+        (push-value run value)))
+    (when (member (first clause) '(:catch_ref :catch_all_ref))
+      (push-value run object))
+    (branch run act (idx-n (car (last clause))))))
+
+(defun throw-object (run object)
+  "Throw OBJECT from the current instruction: caught (:JUMP) or wasm-exception."
+  (multiple-value-bind (index label clause) (find-catch run object)
+    (if (null index)
+        (trap 'wasm-exception :object object)
+        (let ((tag (owner-tag run index)))
+          (if (eq tag (cdr (first (run-owners run))))
+              (catch-exception run index label clause object)
+              (throw tag (list :catch index label clause object)))))))
+
+(defun catch-from-host (run condition)
+  "Handler for a wasm-exception CONDITION out of a host function called by RUN's
+top frame: a try_table of RUN that catches it takes it; else it goes on."
+  (let ((object (wasm-exception-object condition)))
+    (multiple-value-bind (index label clause) (find-catch run object)
+      (when index
+        (throw (owner-tag run index) (list :catch index label clause object))))))
+
+(defun call-host (run callee)
+  "Call the function extern CALLEE (not a cell of this engine) with its arguments
+popped, its results pushed. A wasm-exception out of it goes to a try_table of RUN
+that catches it, if any. Returns NIL."
+  (let ((args (pop-values run (length (func-type-params (extern-type callee))))))
+    (dolist (value (handler-bind ((wasm-exception
+                                    (lambda (c) (catch-from-host run c))))
+                     (call-function callee args)))
+      (push-value run value))
+    nil))
+
 (defun call-extern (run callee)
   "Call the function extern CALLEE from the running frame: a cell of this engine
-pushes a frame (:JUMP); anything else (a host function) is called through
-CALL-FUNCTION with its arguments popped, results pushed (NIL)."
+pushes a frame (:JUMP); anything else (a host function) goes through CALL-HOST
+(NIL)."
   (if (and (typep callee 'lisp-function)
            (eq (instance-engine (cell-instance callee)) (run-engine run)))
       (progn (push-act run callee nil) :jump)
-      (let ((args (pop-values run (length (func-type-params (extern-type callee))))))
-        (dolist (value (call-function callee args))
-          (push-value run value))
-        nil)))
+      (call-host run callee)))
 
 (defun tail-call-extern (run act callee)
   "Tail-call the function extern CALLEE from ACT (the top frame). A cell of this

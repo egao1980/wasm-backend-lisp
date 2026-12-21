@@ -21,8 +21,8 @@
   "An open block: KIND :body :block :loop :if or :else, CODE its instruction list,
 REST the tail at POS, HEIGHT the operand height a branch keeps, ARITY the values
 a branch carries. CATCHES: a try_table's catch clauses (a try_table is a :block
-with them), else NIL. PLAN: :UNKNOWN until the first lookup, then NIL or
-a position-indexed plan for CODE. Reset on a change of code, kept on a loop backedge."
+with them), else NIL. PLAN: :UNKNOWN until the first lookup, then a plan for CODE,
+NIL to bypass, or :RETRY to try admission again at the next loop header."
   kind code rest (pos 0 :type fixnum) (height 0 :type fixnum) (arity 0 :type fixnum)
   (catches nil)
   (plan :unknown))
@@ -142,10 +142,6 @@ exhausted, interrupted); the frame restarts come from the outermost call."
   "Link a fresh or fully reset label onto OUTER."
   (if *free-labels*
       (let* ((link *free-labels*) (label (car link)))
-        ;; The free list is local to a single engine call. Sibling blocks
-        ;; may reuse a plan only for the very same instruction list.
-        (unless (eq code (label-code label))
-          (setf (label-plan label) :unknown))
         (setf *free-labels* (cdr link)
               (cdr link) outer
               (label-kind label) kind
@@ -161,7 +157,8 @@ exhausted, interrupted); the frame restarts come from the outermost call."
 (defun close-labels (act remaining)
   "Retire the innermost labels up to, but excluding, the tail REMAINING."
   (loop for link = (act-labels act) until (eq link remaining)
-        do (setf (act-labels act) (cdr link)
+        do (setf (label-plan (car link)) :unknown
+                 (act-labels act) (cdr link)
                  (cdr link) *free-labels*
                  *free-labels* link)))
 

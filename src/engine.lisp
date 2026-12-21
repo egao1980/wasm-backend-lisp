@@ -2,14 +2,29 @@
 
 ;;; Slice 4b: the interpreter (cl-stack docs/capabilities/wasm.md, "Slice 4b").
 
+(defconstant +plan-limit+ 128)
+(defconstant +compilation-limit+ 64)
+
+(defstruct (residency (:constructor make-residency (capacity &aux
+                                                             (slots (make-array capacity :initial-element nil)))))
+  slots (pressure 0))
+
 (defstruct tier-state
-  "Optional, private to one engine. The lock protects plans and the compiler
-budget. Counters and published code use atomic references, including when
+  "Optional, private to one engine. The lock protects membership and promotion
+reservations. Counters and published code use atomic references, including when
 several threads run the same body. None of this state is part of a snapshot."
   compile-p
   (plans (make-hash-table :test #'eq))
   (lock (concurrency-protocol:make-lock))
-  (attempts 0)
+  (plan-cache (make-residency +plan-limit+))
+  (unit-cache (make-residency +compilation-limit+))
+  (history (make-array 256 :initial-element nil))
+  (cursor 0)
+  (fast-promotions +compilation-limit+)
+  (compiling 0)
+  (plan-evictions 0)
+  (compilation-evictions 0)
+  (plan-bypasses 0)
   (prepared (atomic-protocol:make-atomic-reference :value 0))
   (generated (atomic-protocol:make-atomic-reference :value 0))
   (compilations (atomic-protocol:make-atomic-reference :value 0))
@@ -45,23 +60,38 @@ read them. :execution-tier selects :interpreter (default), :predecoded
             (make-tier-state :compile-p (eq tier :compiled))))))
 
 (defun execution-statistics (engine)
-  "Fresh plist of cumulative counts for this Lisp engine. PREDECODED-RUNS
+  "Fresh plist of diagnostic counts for this Lisp engine. PREDECODED-RUNS
 and COMPILED-RUNS count completed spans. The latter also includes whole
 straight-line bodies and LOOP-RUNS, one per batch with at least one
 complete iteration. LOOP-ITERATIONS counts those iterations. INLINED-CALLS
 counts actual inline calls, including nested sites and calls preceding a
-partial exit. COMPILATIONS includes LOOP-COMPILATIONS. Individual counts
-are atomic and diagnostic only. All stay zero in the interpreter."
+partial exit. COMPILATIONS includes LOOP-COMPILATIONS. CACHED-PLANS and CACHED-COMPILATIONS
+measure current occupancy. Evictions count capacity removals, bypasses count
+declined plan lookups. Other counters are cumulative. All stay zero in the interpreter."
   (let ((state (engine-tier-state engine)))
     (flet ((count-of (reader)
              (if state (atomic-protocol:atomic-reference-value (funcall reader state)) 0)))
-      (list :predecoded-runs (count-of #'tier-state-prepared)
-            :compiled-runs (count-of #'tier-state-generated)
-            :compilations (count-of #'tier-state-compilations)
-            :loop-compilations (count-of #'tier-state-loop-compilations)
-            :loop-runs (count-of #'tier-state-loop-runs)
-            :inlined-calls (count-of #'tier-state-inlined-calls)
-            :loop-iterations (count-of #'tier-state-loop-iterations)))))
+      (multiple-value-bind (plans units plan-evictions unit-evictions bypasses)
+          (if state
+              (concurrency-protocol:with-lock ((tier-state-lock state))
+                (values (hash-table-count (tier-state-plans state))
+                        (count-if #'identity (residency-slots (tier-state-unit-cache state)))
+                        (tier-state-plan-evictions state)
+                        (tier-state-compilation-evictions state)
+                        (tier-state-plan-bypasses state)))
+              (values 0 0 0 0 0))
+        (list :cached-plans plans
+              :cached-compilations units
+              :plan-evictions plan-evictions
+              :compilation-evictions unit-evictions
+              :plan-bypasses bypasses
+              :predecoded-runs (count-of #'tier-state-prepared)
+              :compiled-runs (count-of #'tier-state-generated)
+              :compilations (count-of #'tier-state-compilations)
+              :loop-compilations (count-of #'tier-state-loop-compilations)
+              :loop-runs (count-of #'tier-state-loop-runs)
+              :inlined-calls (count-of #'tier-state-inlined-calls)
+              :loop-iterations (count-of #'tier-state-loop-iterations))))))
 
 (defmethod engine-capabilities ((engine lisp-engine))
   "Fuel, the debugger (#2) and snapshots (#3)."

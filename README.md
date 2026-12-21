@@ -43,13 +43,13 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. Version 0.13.0 adds guarded direct calls to the opt-in `:compiled` tier. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. Version 0.14.0 adds adaptive, bounded caches to `:predecoded` and `:compiled`. The default remains `:interpreter`.
 
 | Tier | What it does |
 |---|---|
 | `:interpreter` | Dispatches one instruction at a time. A good starting point for one-off calls and code dominated by imports. |
 | `:predecoded` | Reuses resolved handlers and operands for straight-line groups of local and numeric instructions. |
-| `:compiled` | Starts with prepared groups and calls Common Lisp `compile` on the eighth eligible execution. Generated loops can complete many iterations between interrupt polls. Compilation time is part of the first call that reaches the threshold. |
+| `:compiled` | Starts with prepared groups and calls Common Lisp `compile` after repeated use. Generated loops can complete many iterations between interrupt polls. Compilation time is part of the first call that reaches the threshold. |
 
 ```lisp
 (let* ((engine (make-instance 'wasm-backend-lisp:lisp-engine :execution-tier :compiled))
@@ -74,7 +74,7 @@ Whole loops must have an empty signature and a balanced operand stack. They can 
 
 Hot loops and straight-line callers can inline small same-instance Wasm helpers that take one or two i32 arguments, use i32 locals and return one i32. Expansion is limited to four call levels and shares the instruction budget across sites. Recursive, indirect, host and cross-instance calls use normal dispatch. The engine checks available call depth and fuel before executing generated code.
 
-For a batch containing calls, the engine checks each target and its nested dependencies under the same per-instance lock used to install new functions. The lock covers the bounded batch and is released before the next poll or debugger stop. A changed target sends execution back to ordinary dispatch before any effects from that batch. A replacement can compile again after warmup. Alternating between instances with different definitions can reduce reuse because a region caches one variant. After the compilation limit, calls still see live edits.
+For a batch containing calls, the engine checks each target and its nested dependencies under the same per-instance lock used to install new functions. The lock covers the bounded batch and is released before the next poll or debugger stop. A changed target sends execution back to ordinary dispatch before any effects from that batch. A replacement can compile again after warmup. Alternating between instances with different definitions can reduce reuse because a region caches one variant. Live edits remain visible even when the cache is full.
 
 Read `:inlined-calls` from `execution-statistics` to count calls actually executed inline, including nested calls. Compare the counter before and after your workload. See the [running caller and direct-call benchmarks](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#guarded-direct-calls).
 
@@ -82,7 +82,15 @@ Each iteration reserves enough fuel and time before the next poll for the longes
 
 Use `execution-statistics` to check whether a loop compiled. `:loop-compilations` counts generated loops, `:loop-runs` counts entries that completed at least one iteration, and `:loop-iterations` counts completed iterations. The aggregate compilation and execution counts include loop units and entries.
 
-Each engine caches at most 128 instruction lists, inspects the first 256 positions of each, and attempts at most 64 compilations. Groups contain 4–32 instructions, or three instructions for a complete body. The cache lives with the engine. Counters report completed prepared groups (`:predecoded-runs`), generated groups (`:compiled-runs`) and successful compilations (`:compilations`). They count groups, so a single Wasm invocation can account for many runs. Short or unsupported code can show zero. See the [execution contract](EXECUTION-TIERS.md) and the [runnable tier comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compare-execution-tiers-at-the-repl).
+### Adaptive caches
+
+Each engine keeps at most 128 resident plans and 64 generated units. A bounded history of 256 recent misses records first sightings and rejected code. A plan normally needs a second visit. Once the plan cache fills, admission requires ten sightings while the entry stays in history. A loop backedge counts as another visit, so a long loop can compile during its first invocation.
+
+Both caches age reuse counts under insertion pressure. Victims have the lowest score, with a fixed slot order for ties. The initial promotion budget allows up to 64 fast attempts after eight eligible visits. Later attempts need 384 eligible visits per region to limit recompilation during churn. Hot code can still compile after the initial budget. Time, garbage collection and hash table iteration order do not decide what gets compiled.
+
+Use `execution-statistics` to distinguish current occupancy from total work. `:cached-plans` and `:cached-compilations` show what is resident now. `:plan-evictions` and `:compilation-evictions` count capacity removals. `:plan-bypasses` includes lookups that skip admission. The cumulative `:compilations` count can exceed 64.
+
+Plans inspect the first 256 positions of an instruction list. Groups contain 4–32 instructions, or three instructions for a complete body. The cache lives with the engine. Counters report completed prepared groups (`:predecoded-runs`), generated groups (`:compiled-runs`) and successful compilations (`:compilations`). They count groups, so a single Wasm invocation can account for many runs. Short or unsupported code can show zero. See the [execution contract](EXECUTION-TIERS.md) and the [runnable tier comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compare-execution-tiers-at-the-repl). See the [large module and Brotli benchmarks](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#adaptive-compilation).
 
 ## A first example
 

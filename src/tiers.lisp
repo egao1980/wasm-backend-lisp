@@ -20,13 +20,27 @@
 
 (defconstant +loop-length+ 64)
 
+(defconstant +region-length+ 192) ; below +PLAN-LENGTH+, so the tail is complete
+
+(defstruct edge-profile
+  ;; Sites contain only original instruction identities and saturated counts.
+  (backedges 0) sites)
+
+(defun region-instruction-p (node)
+  ;; Keep the old loop builder's fast path, including calls and IF arms.
+  (case (instruction-op node)
+    ((:br :br_if) (not (member (idx-n (arg node)) '(0 1))))
+    ((:loop :i32.load8_s :i32.load16_s :i32.load16_u :i32.store16
+      :i32.eq :i32.ne :i32.lt_s :i32.lt_u :i32.gt_s :i32.gt_u
+      :i32.le_s :i32.le_u :i32.ge_s :i32.ge_u) t)))
+
 (defstruct (candidate (:include region))
-  code loop-p)
+  code loop-p profile)
 
 (defstruct loop-unit
   ;; Publish a fresh unit with its guards, never change a running version.
   code loop-p runner cost (max-local -1) memories ifs outer-p
-  dependencies (extra-depth 0))
+  dependencies (extra-depth 0) region-p exits)
 
 (defstruct resident
   (score (atomic-protocol:make-atomic-reference :value 1)))
@@ -107,10 +121,14 @@ instructions have no entry, so even partial execution resumes precisely."
                     (setf start (1+ pos))))))
     (let ((spans (and (some #'identity plan) plan))
           (candidate
-            (when (and compile-p (<= 1 size +loop-length+))
+            (when (and compile-p (<= 1 size +region-length+))
               (let ((loop-p (member (instruction-op (nth (1- size) code)) '(:br :br_if))))
-                (when (or loop-p (find :call code :key #'instruction-op))
-                  (make-candidate :code code :loop-p (not (null loop-p))))))))
+                (when (or loop-p (and (<= size +loop-length+) (find :call code :key #'instruction-op)))
+                  (make-candidate :code code :loop-p (not (null loop-p))
+                                  :profile (when (and loop-p
+                                                      (or (> size +loop-length+)
+                                                          (some #'region-instruction-p code)))
+                                             (make-edge-profile))))))))
       (when (or spans candidate)
         (make-plan :code code :spans spans :candidate candidate)))))
 
@@ -289,6 +307,13 @@ from the real stack and push surviving outputs using normal stack growth."
   ;; require another 376 visits per region to amortize compilation.
   (concurrency-protocol:with-lock ((tier-state-lock state))
     (when (owned-p state plan)
+      ;; A sequence of one-shot calls is insufficient evidence of a hot
+      ;; loop. Writers also hold this lock and skip the busy ticket, so
+      ;; the compiler sees a frozen profile until publication.
+      (when (and (candidate-p region) (candidate-profile region)
+                 (< (edge-profile-backedges (candidate-profile region)) 4))
+        (atomic-protocol:atomic-reference-swap (region-promotion region) 8)
+        (return-from reserve-promotion nil))
       (if (or (= (tier-state-compiling state) +compilation-limit+)
               (and fast-p (zerop (tier-state-fast-promotions state))))
           (progn
@@ -302,7 +327,7 @@ from the real stack and push surviving outputs using normal stack growth."
   (let ((unit (make-loop-unit :code (candidate-code candidate)
                               :loop-p (candidate-loop-p candidate))))
     (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
-      (multiple-value-bind (form transient) (loop-form unit act)
+      (multiple-value-bind (form transient) (loop-form unit act (candidate-profile candidate))
         (values form unit transient)))))
 
 (defun decline-promotion (state plan region unit transient)
@@ -338,6 +363,9 @@ clear only our own ticket. Retirement permanently ends plan ownership."
                              (when (and unit (loop-unit-loop-p unit))
                                (atomic-protocol:atomic-reference-update
                                 (tier-state-loop-compilations state) #'1+))
+                             (when (and unit (loop-unit-region-p unit))
+                               (atomic-protocol:atomic-reference-update
+                                (tier-state-region-compilations state) #'1+))
                              (when unit (setf (loop-unit-runner unit) function))
                              (or unit function))))
                (concurrency-protocol:with-lock ((tier-state-lock state))

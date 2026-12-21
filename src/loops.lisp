@@ -1,8 +1,8 @@
 (in-package #:wasm-backend-lisp)
 
-;;; A hot loop is a bounded control-flow tree with one terminal backedge.
-;;; Only the instruction list is shared. The runner takes the live activation
-;;; and works within one countdown granted by ATTEND.
+;;; A loop unit owns either a whole iteration or a structured region with
+;;; lexical backedges. Only the instruction list is shared. The runner takes
+;;; the live activation and works within one countdown granted by ATTEND.
 
 (defun empty-signature-p (act node)
   (multiple-value-bind (params results) (block-arity act node)
@@ -24,6 +24,10 @@
        (or (not (loop-unit-outer-p unit))
            (let ((outer (second (act-labels act))))
              (and (eq (label-kind outer) :block) (zerop (label-arity outer)))))
+       (loop for depth in (loop-unit-exits unit)
+             for target = (nth depth (act-labels act))
+             always (and target (member (label-kind target) '(:block :loop :if :else))
+                         (zerop (label-arity target))))
        (loop for node in (loop-unit-ifs unit) always (empty-signature-p act node))
        (loop for index in (loop-unit-memories unit)
              for memories = (instance-memories (act-instance act))
@@ -37,16 +41,18 @@
     (car (label-rest label))))
 
 (defun resume-loop-arm (act pos arm height)
-  "Rebuild one active arm with its parent still pointing at the IF."
+  "Rebuild one active arm or loop with its parent still at the opener."
   (let* ((node (resume-loop-at act pos))
-         (code (if (eq arm :if) (instruction-body node) (instruction-else node))))
+         (code (if (eq arm :else) (instruction-else node) (instruction-body node))))
     (setf (act-labels act) (open-label arm code height 0 (act-labels act)))))
 
 (defun loop-access-form (op data offset address value spill)
   "Guard an entire access before touching any bytes. On a miss leave the
 instruction uncharged and let the interpreter signal with normal restarts."
-  (let* ((word (member op '(:i32.load :i32.store)))
-         (width (if word 4 1)))
+  (let ((width (ecase op
+                 ((:i32.load :i32.store) 4)
+                 ((:i32.load16_s :i32.load16_u :i32.store16) 2)
+                 ((:i32.load8_u :i32.load8_s :i32.store8) 1))))
     `(let ((ea (+ (ux ,address 32) ,offset)))
        (when (> (+ ea ,width) (length ,data))
          ,@spill
@@ -58,16 +64,17 @@ instruction uncharged and let the interpreter signal with normal restarts."
               ,@(loop for k below width
                       collect `(setf (aref ,data (+ ea ,k))
                                      (ldb (byte 8 ,(* 8 k)) ,value)))))
-          (word
-           `(sx (logior ,@(loop for k below width
-                                collect `(ash (aref ,data (+ ea ,k)) ,(* 8 k))))
-                32))
-          (t `(aref ,data ea))))))
+          (t
+           (let ((bits `(logior ,@(loop for k below width
+                                        collect `(ash (aref ,data (+ ea ,k)) ,(* 8 k))))))
+             (if (member op '(:i32.load :i32.load8_s :i32.load16_s))
+                 `(sx ,bits ,(* 8 width))
+                 bits)))))))
 
 ;;; Temporary builder, discarded before COMPILE. All names are generated
 ;;; here, never taken from Wasm. Only checked integers enter the templates.
 (defstruct loop-builder
-  unit act locals dirty data literals temps
+  unit act profile locals dirty data literals temps
   (local-budget 64)
   (remaining +loop-length+) (spill-budget 256))
 
@@ -143,14 +150,73 @@ sites separately against both budgets, even across mutually exclusive arms."
             (max (loop-unit-extra-depth unit) (1+ (length path))))
       (values cell (make-array size :initial-element 0)))))
 
-(defun lower-loop-body (builder code &optional floor arms bindings path)
+(defun region-comparison (op a b)
+  (let ((operator (ecase op
+                    (:i32.eq '=) (:i32.ne '/=)
+                    ((:i32.lt_s :i32.lt_u) '<) ((:i32.gt_s :i32.gt_u) '>)
+                    ((:i32.le_s :i32.le_u) '<=) ((:i32.ge_s :i32.ge_u) '>=))))
+    (if (member op '(:i32.lt_u :i32.gt_u :i32.le_u :i32.ge_u))
+        `(bool (,operator (ux ,a 32) (ux ,b 32)))
+        `(bool (,operator ,a ,b)))))
+
+(defun region-transfer (unit headers depth)
+  ;; HEADERS are innermost first. The root is the only physical loop.
+  (unless (typep depth '(integer 0 32)) (throw 'unsupported-loop nil))
+  (let ((tag (nth depth headers)))
+    (if tag
+        `((incf edges) (incf done) (go ,tag))
+        (let ((real (- depth (1- (length headers)))))
+          (pushnew real (loop-unit-exits unit))
+          `((when (eq (label-kind (nth ,real (act-labels act))) :loop)
+              (incf edges))
+            (branch run act ,real)
+            (return-from batch))))))
+
+(defun segment-guard (builder code arms pos)
+  ;; Each segment ends with a child opener or at the end of this level.
+  ;; A child checks its own allowance on every trip. Stop the lookahead
+  ;; even for an input list larger than the lowering budget.
+  (let ((cost (loop for node in code repeat +region-length+ count t
+                    until (eq (instruction-op node) :loop))))
+    `(when (< left ,cost)
+       ,@(loop-spill builder nil arms pos)
+       (return-from batch))))
+
+(defun observe-branch (state run act node)
+  "Called only for ordinary compiled-tier branch dispatch. Attribute child
+observations to still warming parents, without retaining the activation."
+  (let* ((depth (idx-n (arg node)))
+         (taken (or (eq (instruction-op node) :br) (not (zerop (peek-value run))))))
+    (loop for label in (act-labels act) for level below 8
+          for plan = (label-plan label)
+          for candidate = (and (plan-p plan) (plan-candidate plan))
+          for profile = (and candidate (candidate-profile candidate))
+          while (eq (label-kind label) :loop)
+          when (and profile (integerp (atomic-protocol:atomic-reference-value
+                                       (region-promotion candidate))))
+          do (concurrency-protocol:with-lock ((tier-state-lock state))
+               (when (and (owned-p state plan)
+                          (integerp (atomic-protocol:atomic-reference-value
+                                     (region-promotion candidate))))
+                 (when (and taken (eql depth level) (< (edge-profile-backedges profile) 255))
+                   (incf (edge-profile-backedges profile)))
+                 (let ((site (assoc node (edge-profile-sites profile))))
+                   (when (and (null site) (< (length (edge-profile-sites profile)) +region-length+))
+                     (setf site (list node 0 0))
+                     (push site (edge-profile-sites profile)))
+                   (when site
+                     (if taken
+                         (when (< (second site) 255) (incf (second site)))
+                         (when (< (third site) 255) (incf (third site)))))))))))
+
+(defun lower-loop-body (builder code &optional floor arms bindings path headers)
   "Return ordered forms and maximum cost. Each arm must preserve the
 incoming stack tail by identity. Charge straight runs together, splitting
 before guards and at control edges so only executed instructions count.
 A non-NIL BINDINGS denotes a pure inline callee. It starts with an empty
 virtual stack and maps local indices to immutable operand names or literals."
   (let ((unit (loop-builder-unit builder))
-        (stack floor) (forms nil) (pending 0) (cost 0))
+        (stack floor) (forms nil) (cold nil) (pending 0) (cost 0))
     (labels ((decline () (throw 'unsupported-loop nil))
              (emit (form) (push form forms))
              (charge ()
@@ -166,6 +232,34 @@ virtual stack and maps local indices to immutable operand names or literals."
                  (push name (loop-builder-temps builder))
                  (emit `(setf ,name ,form))
                  (push name stack)))
+             (transfer (node depth condition)
+               (let* ((path (region-transfer unit headers depth))
+                      (site (assoc node (edge-profile-sites (loop-builder-profile builder)))))
+                 ;; Emit the common successor inline and send the other
+                 ;; to a guarded continuation. Neither path is speculative.
+                 (cond ((null condition) (mapc #'emit path))
+                       ((and site (> (second site) (third site)))
+                        (let ((skip (gensym "FALLTHROUGH")))
+                          (emit `(when (zerop ,condition) (go ,skip)))
+                          (mapc #'emit path)
+                          (emit skip)))
+                       (t
+                        (let ((exit (gensym "TAKEN")))
+                          (emit `(unless (zerop ,condition) (go ,exit)))
+                          (push (cons exit path) cold))))))
+             (child (node pos more)
+               (when (or (null headers) stack (>= (length headers) 8)
+                         (null (instruction-body node)))
+                 (decline))
+               (push node (loop-unit-ifs unit))
+               (incf pending)
+               (charge)
+               (let ((entry `(resume-loop-arm act ,pos :loop (run-sp run))))
+                 (mapc #'emit
+                       (lower-loop-body builder (instruction-body node) nil
+                                        (cons entry arms) nil nil
+                                        (cons (gensym "CHILD") headers))))
+               (when more (emit (segment-guard builder more arms (1+ pos)))))
              (arm (body pos kind)
                (let ((entry `(resume-loop-arm act ,pos ,kind
                                               (+ (run-sp run) ,(length stack)))))
@@ -222,7 +316,7 @@ virtual stack and maps local indices to immutable operand names or literals."
                       (index (idx-n (memarg-memory memarg)))
                       (offset (memarg-offset memarg))
                       (spill (loop-spill builder stack arms pos))
-                      (value (when (member op '(:i32.store :i32.store8)) (take)))
+                      (value (when (member op '(:i32.store :i32.store8 :i32.store16)) (take)))
                       (address (take)))
                  (unless (and (typep index '(unsigned-byte 32))
                               (typep offset '(unsigned-byte 32)))
@@ -230,16 +324,28 @@ virtual stack and maps local indices to immutable operand names or literals."
                  (let ((form (loop-access-form op (loop-data builder index)
                                                offset address value spill)))
                    (if value (emit form) (produce form))))))
+      (when headers
+        (emit (first headers))
+        (emit (segment-guard builder code arms 0))
+        (when arms (emit '(setf nested-p t))))
       (loop for (node . more) on code for pos from 0
             for op = (instruction-op node) do
               (when (minusp (decf (loop-builder-remaining builder))) (decline))
               (incf cost)
-              (when (or (and bindings (member op '(:i32.load :i32.store :i32.load8_u :i32.store8)))
+              (when (or (and headers (member op '(:call :if)))
                         (and (or bindings (not (loop-unit-loop-p unit))) (member op '(:if :br :br_if))))
                 (decline))
               (case op
                 (:call (inline-call node))
-                ((:i32.load :i32.store :i32.load8_u :i32.store8)
+                (:loop (child node pos more))
+                ((:i32.eq :i32.ne :i32.lt_s :i32.lt_u :i32.gt_s :i32.gt_u
+                  :i32.le_s :i32.le_u :i32.ge_s :i32.ge_u)
+                 (unless headers (decline))
+                 (incf pending)
+                 (let* ((b (take)) (a (take)))
+                   (produce (region-comparison op a b))))
+                ((:i32.load :i32.store :i32.load8_u :i32.store8 :i32.load8_s :i32.load16_s :i32.load16_u :i32.store16)
+                 (when bindings (decline))
                  (charge)
                  (memory node op pos))
                 (:if
@@ -255,10 +361,13 @@ virtual stack and maps local indices to immutable operand names or literals."
                 ((:br :br_if)
                  (let ((condition (when (eq op :br_if) (take)))
                        (depth (idx-n (arg node))))
-                   (when (or arms stack) (decline))
+                   (when (or (and arms (null headers)) stack) (decline))
                    (incf pending)
                    (charge)
-                   (cond ((and (null more) (eql depth 0))
+                   (cond (headers
+                          (when (and more (null condition)) (decline))
+                          (transfer node depth condition))
+                         ((and (null more) (eql depth 0))
                           (emit '(incf done))
                           (when condition
                             (emit `(when (zerop ,condition)
@@ -286,21 +395,38 @@ virtual stack and maps local indices to immutable operand names or literals."
              (dolist (item (reverse stack)) (emit `(push-value run ,item)))
              (emit `(setf (label-pos label) ,(length code) (label-rest label) nil))
              (emit '(incf done))))
-      (values (nreverse forms) cost (first stack)))))
+      (if headers
+          (let ((exit (gensym "END")))
+            ;; A balanced fallthrough closes only this lexical loop.
+            (values
+             (list `(tagbody
+                      ,@(nreverse forms)
+                      (incf done)
+                      ,@(if arms
+                            `((go ,exit))
+                            '((end-label run act label) (return-from batch)))
+                      ,@(loop for path in (nreverse cold) append path)
+                      ,exit))
+             cost))
+          (values (nreverse forms) cost (first stack))))))
 
-(defun loop-form (unit act)
+(defun loop-form (unit act &optional profile)
   "The real stack and labels stay at the header until an exit. Flush dirty
 locals and the exact remaining allowance once, even on a partial iteration."
   (catch 'unsupported-loop
-    (let* ((builder (make-loop-builder :unit unit :act act))
+    (let* ((builder (make-loop-builder :unit unit :act act :profile profile
+                                       :remaining (if profile +region-length+ +loop-length+)))
            (code (loop-unit-code unit)))
-      (multiple-value-bind (body cost) (lower-loop-body builder code)
+      (setf (loop-unit-region-p unit) (not (null profile)))
+      (multiple-value-bind (body cost)
+          (lower-loop-body builder code nil nil nil nil (and profile (list (gensym "ROOT"))))
         (unless (loop-context-p unit act) (return-from loop-form (values nil :context)))
-        (setf (loop-unit-cost unit) cost)
+        (setf (loop-unit-cost unit) (if profile 1 cost))
         `(lambda (run act label left)
            (declare (ignorable label) (type fixnum left))
            (let* ((locals (act-locals act))
                   (done 0) (calls 0)
+                  ,@(when profile '((initial left) (edges 0) (nested-p nil)))
                   ,@(loop for (index . name) in (loop-builder-locals builder)
                           collect `(,name (svref locals ,index)))
                   ,@(loop for (index . name) in (loop-builder-data builder)
@@ -311,13 +437,15 @@ locals and the exact remaining allowance once, even on a partial iteration."
                       ,@(loop for (index . name) in (loop-builder-data builder)
                               collect `(type octets ,name)))
              (block batch
-               ,(if (loop-unit-loop-p unit)
+               ,(if (and (not profile) (loop-unit-loop-p unit))
                     `(loop while (>= left ,cost) do ,@body)
                     `(progn ,@body)))
              ,@(loop for index in (loop-builder-dirty builder)
                      collect `(setf (svref locals ,index) ,(loop-local builder index)))
              (setf (run-countdown run) left)
-             (values done calls)))))))
+             ,(if profile
+                  '(when (< left initial) (values done calls edges nested-p))
+                  '(values done calls))))))))
 
 (defun candidate-header-p (candidate run act label)
   (if (candidate-loop-p candidate)
@@ -335,13 +463,17 @@ plan before spending a slot. Never keep a generated form in history."
                  (dependencies-current-p prior act)))
       (return-from analyze-admission (values nil prior))))
   (let ((plan (prepare-plan (car entry) (tier-state-compile-p state))))
-    (cond ((or (null plan) (plan-spans plan)) plan)
+    (cond ((or (null plan)
+               (and (plan-spans plan)
+                    (not (and (plan-candidate plan) (candidate-profile (plan-candidate plan))))))
+           plan)
           ((not (candidate-header-p (plan-candidate plan) run act label))
-           (values nil :seen))
+           (values (and (plan-spans plan) plan) :seen))
           (t
            (multiple-value-bind (form unit transient)
                (candidate-form (plan-candidate plan) act)
              (cond (form plan)
+                   ((plan-spans plan) (setf (plan-candidate plan) nil) plan)
                    (transient (values nil :seen))
                    (t (values nil (and (loop-unit-dependencies unit) unit)))))))))
 
@@ -365,7 +497,7 @@ plan before spending a slot. Never keep a generated form in history."
                                   (run-max-depth run))
                               (loop-context-p unit act))
                      (funcall (loop-unit-runner unit) run act label allowance))))
-            (multiple-value-bind (done calls)
+            (multiple-value-bind (done calls edges nested-p)
                 (if (loop-unit-dependencies unit)
                     (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
                       (if (dependencies-current-p unit act)
@@ -379,9 +511,15 @@ plan before spending a slot. Never keep a generated form in history."
                 (when (plusp calls)
                   (atomic-protocol:atomic-reference-update
                    (tier-state-inlined-calls state) (lambda (n) (+ n calls))))
-                (when (plusp done)
+                (when edges
+                  (atomic-protocol:atomic-reference-update (tier-state-region-runs state) #'1+)
+                  (atomic-protocol:atomic-reference-update
+                   (tier-state-region-backedges state) (lambda (n) (+ n edges)))
+                  (when nested-p
+                    (atomic-protocol:atomic-reference-update (tier-state-nested-region-runs state) #'1+)))
+                (when (or edges (plusp done))
                   (atomic-protocol:atomic-reference-update (tier-state-generated state) #'1+)
-                  (when (loop-unit-loop-p unit)
+                  (when (and (plusp done) (loop-unit-loop-p unit))
                     (atomic-protocol:atomic-reference-update (tier-state-loop-runs state) #'1+)
                     (atomic-protocol:atomic-reference-update
                      (tier-state-loop-iterations state) (lambda (n) (+ n done)))))
@@ -397,7 +535,14 @@ plan before spending a slot. Never keep a generated form in history."
   (let ((plan (label-plan label)))
     (when (and (plan-p plan) (not (act-eval-p act)))
       (when (zerop (label-pos label)) (note-reuse plan))
-      (or (and (plan-candidate plan) (zerop (label-pos label))
-               (run-unit state plan run act label allowance))
-          (and (plan-spans plan)
-               (run-span state run act label allowance plan))))))
+      ;; Only compiled plans have a candidate. An ordinary branch cannot
+      ;; be part of a span, so its exact outcome is now observable.
+      (when (plan-candidate plan)
+        (when (and (zerop (label-pos label))
+                   (run-unit state plan run act label allowance))
+          (return-from run-plan t))
+        (let ((node (car (label-rest label))))
+          (when (member (instruction-op node) '(:br :br_if))
+            (observe-branch state run act node))))
+      (and (plan-spans plan)
+           (run-span state run act label allowance plan)))))

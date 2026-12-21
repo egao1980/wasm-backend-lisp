@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. Version 0.14.0 adds adaptive, bounded caches to `:predecoded` and `:compiled`. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. Version 0.15.0 adds profile-guided regions to `:compiled`. The default remains `:interpreter`.
 
 | Tier | What it does |
 |---|---|
@@ -70,7 +70,13 @@ Prepared code uses the original instruction list as its key. An active frame fin
 
 Generated arithmetic handles local reads and writes, i32 constants, add, subtract, multiply, bitwise AND/OR/XOR and left shift, plus f32/f64 constants, add, subtract and multiply. Float results use the same bit-exact arithmetic as the interpreter.
 
-Whole loops must have an empty signature and a balanced operand stack. They can include `if`/`else`, `i32.eqz`, a backedge (`br 0` or `br_if 0`), a conditional exit to an enclosing block and checked memory32 accesses (`i32.load`, `i32.store`, `i32.load8_u`, `i32.store8`). Memory64 accesses and unsupported control flow keep the ordinary dispatch and numeric group paths. The compiler limits the loop tree to 64 instructions and six nested conditionals.
+Whole loops must have an empty signature and a balanced operand stack. The original loop compiler accepts up to 64 instructions and six nested conditionals. It supports `if`/`else`, `i32.eqz`, a backedge (`br 0` or `br_if 0`), an exit to an enclosing block and checked memory32 accesses (`i32.load`, `i32.store`, `i32.load8_u`, `i32.store8`).
+
+The region compiler handles larger loops, multiple conditional exits, signed and unsigned comparisons, halfword accesses and nested loops. During warmup the engine counts branches back to the loop header and records both outcomes at each conditional branch. Promotion requires at least four observed backedges in addition to normal warmup. Generated Common Lisp puts the more frequent path inline and checks the condition every time. Later inputs can take either path. The engine uses instruction counts for these decisions and checks fuel and interrupt budgets inside nested loops.
+
+Regions are limited to 192 instructions and eight levels. Child loops need an empty operand stack relative to the region and balanced joins. Unsupported shapes and memory64 accesses fall back to existing execution paths. The same bounded engine cache holds regions and simpler compiled code.
+
+Inspect `execution-statistics` before and after a workload. `:region-compilations` counts successful compilations, `:region-runs` counts executed batches, `:region-backedges` counts taken branches back to loop headers and `:nested-region-runs` counts batches that executed nested control flow together. The [executable Brotli benchmark](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#profile-guided-regions) compares first calls and repeated decodes, checks all output bytes and compares fuel stops with the interpreter. On two 64 KiB outputs the first compiled decode took longer than in 0.14.0, while repeated decodes were substantially faster.
 
 Hot loops and straight-line callers can inline small same-instance Wasm helpers that take one or two i32 arguments, use i32 locals and return one i32. Expansion is limited to four call levels and shares the instruction budget across sites. Recursive, indirect, host and cross-instance calls use normal dispatch. The engine checks available call depth and fuel before executing generated code.
 

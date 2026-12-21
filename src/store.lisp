@@ -274,7 +274,7 @@ IDENTITY: the canonical-type of its type."))
                       :func func :locals (cell-locals cell)
                       :code (if (typep func 'packed-func)
                                 (packed-code func)
-                                (pack-arm (func-body func))))))
+                                (pack-arm (func-code func))))))
           (if (cell-compact cell)
               (atomic-protocol:atomic-reference-update
                (cell-compact cell) (constantly entry))

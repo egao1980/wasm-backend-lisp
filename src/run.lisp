@@ -316,8 +316,11 @@ loop, checking fuel and the next poll before each instruction or span."
                       (run-isp run) (run-sp run)))
               ;; ATTEND issues one instruction at a time for stops. A block
               ;; must fit the entire allowance, including the next poll.
-              (unless (and state (>= n 3) (cddr rest)
-                           (label-plan label) (run-span state run act label n))
+              (unless (and state (label-plan label) (> n 1)
+                           (or (cddr rest)
+                               (and (zerop (label-pos label))
+                                    (eq (label-kind label) :loop)))
+                           (run-plan state run act label n))
                 (setf (run-countdown run) (1- n))
                 (unless (dispatch-jump-p run act node)
                   (advance label)))))))))

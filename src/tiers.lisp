@@ -1,10 +1,9 @@
 (in-package #:wasm-backend-lisp)
 
-;;; A plan indexes disjoint straight-line spans in an original instruction
-;;; list. Reuse it only while the label has the identical instruction list.
-;;; Redefinition gives new calls a new list. Calls, memory, imports, trapping
-;;; operations and control flow always dispatch at their actual PC.
-;;; Compiled float operations use the same bit-exact functions as the interpreter.
+;;; Plans hold spans and a possible whole loop, keyed by original instruction
+;;; list identity. Redefinition gives new calls a new list. Spans stop before
+;;; memory, control flow or traps. Whole loops have explicit side exits.
+;;; Both use the interpreter's bit-exact float operations.
 
 (defconstant +plan-length+ 256)
 (defconstant +plan-limit+ 128)
@@ -14,11 +13,20 @@
 (defstruct (decoded (:constructor decoded (op handler operand)))
   op handler operand)
 
-(defstruct span
-  ops tail max-local
-  ;; Remaining visits before promotion, then NIL while compiling or if
-  ;; declined, or the generated function. Never used for public accounting.
+(defstruct region
+  ;; Remaining visits, NIL while compiling or declined, then a function.
   (promotion (atomic-protocol:make-atomic-reference :value 8)))
+
+(defstruct (span (:include region))
+  ops tail max-local)
+
+(defconstant +loop-length+ 64)
+
+(defstruct (loop-unit (:include region))
+  ;; Only the winner of the promotion CAS fills in the entry guards.
+  code cost (max-local -1) memories ifs outer-p)
+
+(defstruct plan spans loop)
 
 (defun decode-op (node)
   "Only nontrapping operations. Each handler takes RUN, ACT and its
@@ -59,7 +67,7 @@ resolved operand. A binary handler accepts the original node."
         :i32.add :i32.sub :i32.mul :i32.and :i32.or :i32.xor :i32.shl)
        (decoded op (op-handler op) node)))))
 
-(defun prepare-plan (code)
+(defun prepare-plan (code compile-p)
   "Inspect only the bounded prefix. Interior positions and unsupported
 instructions have no entry, so even partial execution resumes precisely."
   (let* ((size (loop for tail on code repeat +plan-length+ count t))
@@ -88,7 +96,20 @@ instructions have no entry, so even partial execution resumes precisely."
                   (progn
                     (finish pos tail)
                     (setf start (1+ pos))))))
-    (and (some #'identity plan) plan)))
+    (let ((spans (and (some #'identity plan) plan))
+          (unit (when (and compile-p (<= 1 size +loop-length+)
+                           (member (instruction-op (nth (1- size) code)) '(:br :br_if))
+                           ;; Calls require a live frame. Keep any spans, but
+                           ;; avoid checking a loop candidate on every return.
+                           (not (find-if (lambda (node)
+                                           (member (instruction-op node)
+                                                   '(:call :call_indirect :call_ref
+                                                     :return_call :return_call_indirect
+                                                     :return_call_ref)))
+                                         code)))
+                  (make-loop-unit :code code))))
+      (when (or spans unit)
+        (make-plan :spans spans :loop unit)))))
 
 (defun plan-for (state code)
   "Retain up to +PLAN-LIMIT+ lists for the engine lifetime. Once full,
@@ -98,7 +119,7 @@ existing plans stay usable and misses fall through to the interpreter."
       (multiple-value-bind (plan found) (gethash code plans)
         (cond (found plan)
               ((< (hash-table-count plans) +plan-limit+)
-               (setf (gethash code plans) (prepare-plan code))))))))
+               (setf (gethash code plans) (prepare-plan code (tier-state-compile-p state)))))))))
 
 (defun binary-form (op a b)
   (ecase op
@@ -148,45 +169,45 @@ from the real stack and push surviving outputs using normal stack growth."
          (declare (ignorable locals ,@(mapcar #'first bindings)))
          ,@(loop for value in (reverse stack) collect `(push-value run ,value))))))
 
-(defun promote-span (state span)
-  "At most one attempt per span. Reserve under the lock, compile outside it.
-A rejected compilation retains the prepared path. Never catch Wasm errors."
-  (when (concurrency-protocol:with-lock ((tier-state-lock state))
-          (when (< (tier-state-attempts state) +compilation-limit+)
-            (incf (tier-state-attempts state))))
-    (let ((form (span-form (span-ops span))))
+(defun promote-region (state region act)
+  "Reserve one attempt per eligible hot region. Compile outside the lock.
+A rejected compilation retains the ordinary path. Never catch Wasm errors."
+  (let* ((loop-p (loop-unit-p region))
+         (form (if loop-p (loop-form region act) (span-form (span-ops region)))))
+    (when (and form
+               (concurrency-protocol:with-lock ((tier-state-lock state))
+                 (when (< (tier-state-attempts state) +compilation-limit+)
+                   (incf (tier-state-attempts state)))))
       (multiple-value-bind (function warnings failure)
           (handler-case (cl:compile nil form)
             (program-error () nil))
         (declare (ignore warnings))
         (when (and function (not failure))
           (atomic-protocol:atomic-reference-update (tier-state-compilations state) #'1+)
-          (atomic-protocol:atomic-reference-swap (span-promotion span) function)
+          (when loop-p
+            (atomic-protocol:atomic-reference-update (tier-state-loop-compilations state) #'1+))
+          (atomic-protocol:atomic-reference-swap (region-promotion region) function)
           function)))))
 
-(defun generated-runner (state span)
-  (let* ((slot (span-promotion span))
+(defun generated-runner (state region act)
+  (let* ((slot (region-promotion region))
          (value (atomic-protocol:atomic-reference-value slot)))
     (cond ((functionp value) value)
           ((and value
                 (atomic-protocol:atomic-reference-compare-and-set
                  slot value (and (> value 1) (1- value)))
                 (= value 1))
-           (promote-span state span)))))
+           (promote-region state region act)))))
 
-(defun run-span (state run act label allowance)
+(defun run-span (state run act label allowance spans)
   "Consume a complete block or leave all interpreter state untouched.
 The next loop iteration refreshes ISP before any stop or trapping op."
-  (when (eq (label-plan label) :unknown)
-    (setf (label-plan label)
-          (unless (act-eval-p act) (plan-for state (label-code label)))))
-  (let* ((plan (label-plan label))
-         (pos (label-pos label))
-         (span (and plan (< pos (length plan)) (svref plan pos))))
+  (let* ((pos (label-pos label))
+         (span (and (< pos (length spans)) (svref spans pos))))
     (when (and span (< (span-max-local span) (length (act-locals act)))
                (<= (length (span-ops span)) allowance))
       (let* ((ops (span-ops span))
-             (runner (and (tier-state-compile-p state) (generated-runner state span))))
+             (runner (and (tier-state-compile-p state) (generated-runner state span act))))
         (if runner
             (funcall runner run act)
             (loop for entry across ops do

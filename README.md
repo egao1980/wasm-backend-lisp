@@ -43,13 +43,13 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Version 0.11.0 adds two opt-in execution tiers. Choose one when creating the engine. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. Version 0.12.0 adds whole-loop compilation to the opt-in `:compiled` tier. The default remains `:interpreter`.
 
 | Tier | What it does |
 |---|---|
-| `:interpreter` | Dispatches one instruction at a time. A good starting point for one-off calls and code dominated by memory or imports. |
+| `:interpreter` | Dispatches one instruction at a time. A good starting point for one-off calls and code dominated by imports. |
 | `:predecoded` | Reuses resolved handlers and operands for straight-line groups of local and numeric instructions. |
-| `:compiled` | Starts with prepared groups and calls Common Lisp `compile` on the eighth eligible execution. Good candidates include repeated arithmetic inside loops. |
+| `:compiled` | Starts with prepared groups and calls Common Lisp `compile` on the eighth eligible execution. Generated loops can complete many iterations between interrupt polls. Compilation time is part of the first call that reaches the threshold. |
 
 ```lisp
 (let* ((engine (make-instance 'wasm-backend-lisp:lisp-engine :execution-tier :compiled))
@@ -68,7 +68,13 @@ Version 0.11.0 adds two opt-in execution tiers. Choose one when creating the eng
 
 Prepared code uses the original instruction list as its key. An active frame finishes its current body. Future calls use the replacement, even through a saved export. Stepping and breakpoints run at the original instruction positions. A group executes only when its entire length fits before the next interrupt poll and fuel boundary. Otherwise the interpreter advances one instruction at a time. Frame edits, traps, restarts and snapshots use the same live Wasm state.
 
-The engine handles local reads and writes, i32 constants, add, subtract, multiply, bitwise AND/OR/XOR and left shift, plus f32/f64 constants, add, subtract and multiply. Float results use the same bit-exact arithmetic as the interpreter. Calls, branches, memory operations and potentially trapping instructions retain ordinary dispatch.
+Generated arithmetic handles local reads and writes, i32 constants, add, subtract, multiply, bitwise AND/OR/XOR and left shift, plus f32/f64 constants, add, subtract and multiply. Float results use the same bit-exact arithmetic as the interpreter.
+
+Whole loops must have an empty signature and a balanced operand stack. They can include `if`/`else`, `i32.eqz`, a backedge (`br 0` or `br_if 0`), a conditional exit to an enclosing block and checked memory32 accesses (`i32.load`, `i32.store`, `i32.load8_u`, `i32.store8`). Calls, memory64 accesses and unsupported control flow keep the ordinary dispatch and numeric group paths. The compiler limits the loop tree to 64 instructions and six nested conditionals.
+
+Each iteration reserves enough fuel and time before the next poll for the longest path, then charges only the executed path. If the budget is short, normal dispatch handles the next instruction. On a failed bounds check the engine restores the exact instruction, operands, labels and locals for the debugger. Earlier stores remain committed. You can grow memory and retry just the faulting instruction.
+
+Use `execution-statistics` to check whether a loop compiled. `:loop-compilations` counts generated loops, `:loop-runs` counts entries that completed at least one iteration, and `:loop-iterations` counts completed iterations. The aggregate compilation and execution counts include loop units and entries.
 
 Each engine caches at most 128 instruction lists, inspects the first 256 positions of each, and attempts at most 64 compilations. Groups contain 4–32 instructions, or three instructions for a complete body. The cache lives with the engine. Counters report completed prepared groups (`:predecoded-runs`), generated groups (`:compiled-runs`) and successful compilations (`:compilations`). They count groups, so a single Wasm invocation can account for many runs. Short or unsupported code can show zero. See the [execution contract](EXECUTION-TIERS.md) and the [runnable tier comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compare-execution-tiers-at-the-repl).
 

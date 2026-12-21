@@ -12,7 +12,10 @@ several threads run the same body. None of this state is part of a snapshot."
   (attempts 0)
   (prepared (atomic-protocol:make-atomic-reference :value 0))
   (generated (atomic-protocol:make-atomic-reference :value 0))
-  (compilations (atomic-protocol:make-atomic-reference :value 0)))
+  (compilations (atomic-protocol:make-atomic-reference :value 0))
+  (loop-compilations (atomic-protocol:make-atomic-reference :value 0))
+  (loop-runs (atomic-protocol:make-atomic-reference :value 0))
+  (loop-iterations (atomic-protocol:make-atomic-reference :value 0)))
 
 (defclass lisp-engine (wasm-engine)
   ((calls :initform (atomic-protocol:make-atomic-reference :value '()) :reader engine-call-list)
@@ -42,15 +45,19 @@ read them. :execution-tier selects :interpreter (default), :predecoded
 
 (defun execution-statistics (engine)
   "Fresh plist of cumulative counts for this Lisp engine. PREDECODED-RUNS
-and COMPILED-RUNS count completed blocks, including each loop iteration's
-blocks. COMPILATIONS counts successful generated units. Individual counts
-are atomic and diagnostic only. All three stay zero in the interpreter."
+and COMPILED-RUNS count completed spans. The latter also includes LOOP-RUNS,
+one per batch with at least one complete iteration. LOOP-ITERATIONS counts
+those iterations. COMPILATIONS includes LOOP-COMPILATIONS. Individual counts
+are atomic and diagnostic only. All stay zero in the interpreter."
   (let ((state (engine-tier-state engine)))
     (flet ((count-of (reader)
              (if state (atomic-protocol:atomic-reference-value (funcall reader state)) 0)))
       (list :predecoded-runs (count-of #'tier-state-prepared)
             :compiled-runs (count-of #'tier-state-generated)
-            :compilations (count-of #'tier-state-compilations)))))
+            :compilations (count-of #'tier-state-compilations)
+            :loop-compilations (count-of #'tier-state-loop-compilations)
+            :loop-runs (count-of #'tier-state-loop-runs)
+            :loop-iterations (count-of #'tier-state-loop-iterations)))))
 
 (defmethod engine-capabilities ((engine lisp-engine))
   "Fuel, the debugger (#2) and snapshots (#3)."

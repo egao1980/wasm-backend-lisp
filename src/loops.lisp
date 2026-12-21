@@ -67,7 +67,8 @@ instruction uncharged and let the interpreter signal with normal restarts."
 ;;; Temporary builder, discarded before COMPILE. All names are generated
 ;;; here, never taken from Wasm. Only checked integers enter the templates.
 (defstruct loop-builder
-  unit locals dirty data literals temps
+  unit act locals dirty data literals temps
+  (local-budget 64)
   (remaining +loop-length+) (spill-budget 256))
 
 (defun loop-local (builder index)
@@ -95,10 +96,59 @@ instruction uncharged and let the interpreter signal with normal restarts."
     ,@(loop for item in (reverse stack) collect `(push-value run ,item))
     (setf (run-isp run) (run-sp run))))
 
-(defun lower-loop-body (builder code &optional floor arms)
+(defun inline-i32-p (type)
+  (and (typep type 'num-type) (eq (num-type-kind type) :i32)))
+
+(defun inline-target (act index)
+  "Resolve against the running instance, never an import or the caller itself.
+The only supported signature variation is the number of i32 parameters."
+  (let* ((instance (act-instance act))
+         (funcs (instance-funcs instance))
+         (cell (and (< index (length funcs)) (aref funcs index))))
+    (when (and (typep cell 'lisp-function)
+               (eq (cell-instance cell) instance)
+               (= (idx-n (cell-idx cell)) index)
+               (not (eq cell (act-cell act)))
+               (<= 1 (cell-nparams cell) 2)
+               (= (cell-nresults cell) 1)
+               (every #'inline-i32-p (cell-params cell))
+               (inline-i32-p (first (cell-results cell))))
+      cell)))
+
+(defun dependencies-current-p (unit act)
+  ;; The function lock covers this check through the last operation in
+  ;; the batch. A missing target can guard a cached rejection, too.
+  (loop for (index func arity) in (loop-unit-dependencies unit)
+        for cell = (inline-target act index)
+        always (and (eq func (and cell (cell-func cell)))
+                    (eql arity (and cell (cell-nparams cell))))))
+
+(defun inline-locals (builder index path)
+  "Check one edge and allocate its compile-time local mapping. Count repeated
+sites separately against both budgets, even across mutually exclusive arms."
+  (unless (and (typep index '(unsigned-byte 32)) (< (length path) 4))
+    (throw 'unsupported-loop nil))
+  (let* ((unit (loop-builder-unit builder))
+         (cell (inline-target (loop-builder-act builder) index))
+         (func (and cell (cell-func cell)))
+         (arity (and cell (cell-nparams cell))))
+    (pushnew (list index func arity) (loop-unit-dependencies unit) :key #'first)
+    (unless (and cell (not (member cell path)))
+      (throw 'unsupported-loop nil))
+    (let ((size (+ arity (length (cell-locals cell)))))
+      (unless (and (not (minusp (decf (loop-builder-local-budget builder) size)))
+                   (every (lambda (slot) (inline-i32-p (cdr slot))) (func-locals func)))
+        (throw 'unsupported-loop nil))
+      (setf (loop-unit-extra-depth unit)
+            (max (loop-unit-extra-depth unit) (1+ (length path))))
+      (values cell (make-array size :initial-element 0)))))
+
+(defun lower-loop-body (builder code &optional floor arms bindings path)
   "Return ordered forms and maximum cost. Each arm must preserve the
 incoming stack tail by identity. Charge straight runs together, splitting
-before guards and at control edges so only executed instructions count."
+before guards and at control edges so only executed instructions count.
+A non-NIL BINDINGS denotes a pure inline callee. It starts with an empty
+virtual stack and maps local indices to immutable operand names or literals."
   (let ((unit (loop-builder-unit builder))
         (stack floor) (forms nil) (pending 0) (cost 0))
     (labels ((decline () (throw 'unsupported-loop nil))
@@ -120,16 +170,42 @@ before guards and at control edges so only executed instructions count."
                (let ((entry `(resume-loop-arm act ,pos ,kind
                                               (+ (run-sp run) ,(length stack)))))
                  (lower-loop-body builder body stack (cons entry arms))))
+             (inline-call (node)
+               (multiple-value-bind (cell locals)
+                   (inline-locals builder (idx-n (arg node)) path)
+                 (loop for i downfrom (1- (cell-nparams cell)) to 0
+                       do (setf (svref locals i) (take)))
+                 (multiple-value-bind (body extra result)
+                     (lower-loop-body builder (func-body (cell-func cell))
+                                      nil nil locals (cons cell path))
+                   (incf cost extra)
+                   (incf pending)
+                   (charge)
+                   (mapc #'emit body)
+                   (emit '(incf calls))
+                   (push result stack))))
              (numeric (node)
                (let* ((decoded (or (decode-op node) (decline)))
                       (op (decoded-op decoded))
                       (arg (decoded-operand decoded)))
+                 (when bindings
+                   (unless (case op
+                             ((:local.get :local.set :local.tee) (< arg (length bindings)))
+                             ((:i32.const :i32.add :i32.sub :i32.mul :i32.shl
+                               :i32.and :i32.or :i32.xor) t))
+                     (decline)))
                  (case op
-                   (:local.get (produce (loop-local builder arg)))
+                   (:local.get
+                    (if bindings
+                        (push (svref bindings arg) stack)
+                        (produce (loop-local builder arg))))
                    ((:local.set :local.tee)
-                    (let ((value (take)) (name (loop-local builder arg)))
-                      (pushnew arg (loop-builder-dirty builder))
-                      (emit `(setf ,name ,value))
+                    (let ((value (take)))
+                      (if bindings
+                          (setf (svref bindings arg) value)
+                          (progn
+                            (pushnew arg (loop-builder-dirty builder))
+                            (emit `(setf ,(loop-local builder arg) ,value))))
                       (when (eq op :local.tee) (push value stack))))
                    (:i32.const (push arg stack))
                    ((:f32.const :f64.const)
@@ -158,7 +234,11 @@ before guards and at control edges so only executed instructions count."
             for op = (instruction-op node) do
               (when (minusp (decf (loop-builder-remaining builder))) (decline))
               (incf cost)
+              (when (or (and bindings (member op '(:i32.load :i32.store :i32.load8_u :i32.store8)))
+                        (and (or bindings (not (loop-unit-loop-p unit))) (member op '(:if :br :br_if))))
+                (decline))
               (case op
+                (:call (inline-call node))
                 ((:i32.load :i32.store :i32.load8_u :i32.store8)
                  (charge)
                  (memory node op pos))
@@ -196,15 +276,23 @@ before guards and at control edges so only executed instructions count."
                 (otherwise
                  (incf pending)
                  (numeric node))))
-      (unless (eq stack floor) (decline))
       (charge)
-      (values (nreverse forms) cost))))
+      (cond (bindings
+             (unless (and stack (null (cdr stack))) (decline)))
+            ((loop-unit-loop-p unit)
+             (unless (eq stack floor) (decline)))
+            (t
+             (unless (= (length stack) (act-nresults (loop-builder-act builder))) (decline))
+             (dolist (item (reverse stack)) (emit `(push-value run ,item)))
+             (emit `(setf (label-pos label) ,(length code) (label-rest label) nil))
+             (emit '(incf done))))
+      (values (nreverse forms) cost (first stack)))))
 
 (defun loop-form (unit act)
   "The real stack and labels stay at the header until an exit. Flush dirty
 locals and the exact remaining allowance once, even on a partial iteration."
   (catch 'unsupported-loop
-    (let* ((builder (make-loop-builder :unit unit))
+    (let* ((builder (make-loop-builder :unit unit :act act))
            (code (loop-unit-code unit)))
       (multiple-value-bind (body cost) (lower-loop-body builder code)
         (unless (loop-context-p unit act) (return-from loop-form nil))
@@ -212,36 +300,63 @@ locals and the exact remaining allowance once, even on a partial iteration."
         `(lambda (run act label left)
            (declare (ignorable label) (type fixnum left))
            (let* ((locals (act-locals act))
-                  (done 0)
+                  (done 0) (calls 0)
                   ,@(loop for (index . name) in (loop-builder-locals builder)
                           collect `(,name (svref locals ,index)))
                   ,@(loop for (index . name) in (loop-builder-data builder)
                           collect `(,name (lisp-memory-data (frame-memory act ,index))))
                   ,@(loop-builder-literals builder)
                   ,@(loop-builder-temps builder))
-             (declare (ignorable locals) (type fixnum done)
+             (declare (ignorable locals) (type fixnum done calls)
                       ,@(loop for (index . name) in (loop-builder-data builder)
                               collect `(type octets ,name)))
              (block batch
-               (loop while (>= left ,cost) do ,@body))
+               ,(if (loop-unit-loop-p unit)
+                    `(loop while (>= left ,cost) do ,@body)
+                    `(progn ,@body)))
              ,@(loop for index in (loop-builder-dirty builder)
                      collect `(setf (svref locals ,index) ,(loop-local builder index)))
              (setf (run-countdown run) left)
-             done))))))
+             (values done calls)))))))
 
-(defun run-loop (state unit run act label allowance)
-  (when (loop-header-p run act label)
-    (let ((runner (generated-runner state unit act)))
-      (when (and runner (>= allowance (loop-unit-cost unit))
-                 (loop-context-p unit act))
-        (let ((done (funcall runner run act label allowance)))
-          (when (plusp done)
-            (atomic-protocol:atomic-reference-update (tier-state-generated state) #'1+)
-            (atomic-protocol:atomic-reference-update (tier-state-loop-runs state) #'1+)
-            (atomic-protocol:atomic-reference-update
-             (tier-state-loop-iterations state) (lambda (n) (+ n done))))
-          ;; Even a partial iteration may have committed stores or moved PC.
-          t)))))
+(defun run-unit (state candidate run act label allowance)
+  (when (if (candidate-loop-p candidate)
+            (and (eq (label-kind label) :loop) (loop-header-p run act label))
+            (and (eq (label-kind label) :body)
+                 (= (run-sp run) (act-base act))
+                 (eq (label-rest label) (label-code label))))
+    (let ((unit (generated-runner state candidate act)))
+      (when unit
+        (flet ((execute-unit ()
+                 (when (and (loop-unit-runner unit)
+                            (>= allowance (loop-unit-cost unit))
+                            (<= (+ (run-depth run) (loop-unit-extra-depth unit))
+                                (run-max-depth run))
+                            (loop-context-p unit act))
+                   (funcall (loop-unit-runner unit) run act label allowance))))
+          (multiple-value-bind (done calls)
+              (if (loop-unit-dependencies unit)
+                  (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
+                    (if (dependencies-current-p unit act)
+                        (execute-unit)
+                        (progn
+                          (atomic-protocol:atomic-reference-compare-and-set
+                           (region-promotion candidate) unit 8)
+                          nil)))
+                  (execute-unit))
+            ;; NIL declines before execution. Zero may have committed stores,
+            ;; inlined calls or moved the PC without completing an iteration.
+            (when done
+              (when (plusp calls)
+                (atomic-protocol:atomic-reference-update
+                 (tier-state-inlined-calls state) (lambda (n) (+ n calls))))
+              (when (plusp done)
+                (atomic-protocol:atomic-reference-update (tier-state-generated state) #'1+)
+                (when (loop-unit-loop-p unit)
+                  (atomic-protocol:atomic-reference-update (tier-state-loop-runs state) #'1+)
+                  (atomic-protocol:atomic-reference-update
+                   (tier-state-loop-iterations state) (lambda (n) (+ n done)))))
+              t)))))))
 
 (defun run-plan (state run act label allowance)
   (when (eq (label-plan label) :unknown)
@@ -249,8 +364,7 @@ locals and the exact remaining allowance once, even on a partial iteration."
           (unless (act-eval-p act) (plan-for state (label-code label)))))
   (let ((plan (label-plan label)))
     (when (and plan (not (act-eval-p act)))
-      (or (and (plan-loop plan) (zerop (label-pos label))
-               (eq (label-kind label) :loop)
-               (run-loop state (plan-loop plan) run act label allowance))
+      (or (and (plan-candidate plan) (zerop (label-pos label))
+               (run-unit state (plan-candidate plan) run act label allowance))
           (and (plan-spans plan)
                (run-span state run act label allowance (plan-spans plan)))))))

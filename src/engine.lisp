@@ -15,6 +15,7 @@ several threads run the same body. None of this state is part of a snapshot."
   (compilations (atomic-protocol:make-atomic-reference :value 0))
   (loop-compilations (atomic-protocol:make-atomic-reference :value 0))
   (loop-runs (atomic-protocol:make-atomic-reference :value 0))
+  (inlined-calls (atomic-protocol:make-atomic-reference :value 0))
   (loop-iterations (atomic-protocol:make-atomic-reference :value 0)))
 
 (defclass lisp-engine (wasm-engine)
@@ -45,9 +46,11 @@ read them. :execution-tier selects :interpreter (default), :predecoded
 
 (defun execution-statistics (engine)
   "Fresh plist of cumulative counts for this Lisp engine. PREDECODED-RUNS
-and COMPILED-RUNS count completed spans. The latter also includes LOOP-RUNS,
-one per batch with at least one complete iteration. LOOP-ITERATIONS counts
-those iterations. COMPILATIONS includes LOOP-COMPILATIONS. Individual counts
+and COMPILED-RUNS count completed spans. The latter also includes whole
+straight-line bodies and LOOP-RUNS, one per batch with at least one
+complete iteration. LOOP-ITERATIONS counts those iterations. INLINED-CALLS
+counts actual inline calls, including nested sites and calls preceding a
+partial exit. COMPILATIONS includes LOOP-COMPILATIONS. Individual counts
 are atomic and diagnostic only. All stay zero in the interpreter."
   (let ((state (engine-tier-state engine)))
     (flet ((count-of (reader)
@@ -57,6 +60,7 @@ are atomic and diagnostic only. All stay zero in the interpreter."
             :compilations (count-of #'tier-state-compilations)
             :loop-compilations (count-of #'tier-state-loop-compilations)
             :loop-runs (count-of #'tier-state-loop-runs)
+            :inlined-calls (count-of #'tier-state-inlined-calls)
             :loop-iterations (count-of #'tier-state-loop-iterations)))))
 
 (defmethod engine-capabilities ((engine lisp-engine))

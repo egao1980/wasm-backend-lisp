@@ -5,9 +5,14 @@
 (defconstant +plan-limit+ 128)
 (defconstant +compilation-limit+ 64)
 
-(defstruct (residency (:constructor make-residency (capacity &aux
-                                                             (slots (make-array capacity :initial-element nil)))))
-  slots (pressure 0))
+(defstruct (residency (:constructor %make-residency (slots)))
+  ;; Each slot holds either a resident or the next free index (NIL at end).
+  slots (free 0) (count 0) (cursor 0))
+
+(defun make-residency (capacity)
+  (let ((slots (make-array capacity :initial-element nil)))
+    (dotimes (i (1- capacity)) (setf (svref slots i) (1+ i)))
+    (%make-residency slots)))
 
 (defclass region-cache ()
   ((capacity :initarg :capacity :initform 128 :reader region-cache-capacity)
@@ -38,7 +43,9 @@ and may be kept in an idle saved image."))
 reservations. Counters and published code use atomic references, including when
 several threads run the same body. None of this state is part of a snapshot."
   compile-p region-cache
-  (plan-count 0)
+  (replacement-decisions 0)
+  (replacement-probes 0)
+  (max-replacement-probes 0)
   (lock (concurrency-protocol:make-lock))
   (plan-cache (make-residency +plan-limit+))
   (unit-cache (make-residency +compilation-limit+))
@@ -117,7 +124,9 @@ backedges and NESTED-REGION-RUNS counts entries executing child loop code. LOOP-
 counts actual inline calls, including nested sites and calls preceding a
 partial exit. COMPILATIONS includes LOOP-COMPILATIONS. CACHED-PLANS and CACHED-COMPILATIONS
 measure current occupancy. Evictions count capacity removals, bypasses count
-declined plan lookups. REGION-CACHE-ENTRIES is shared occupancy. Each engine
+declined plan lookups. Replacement decisions include free slots. Probes
+count inspected candidates, including the winner and any aging work.
+REGION-CACHE-ENTRIES is shared occupancy. Each engine
 counts its own installed hits, missed lookups, capacity replacements and
 promotions deferred for estimated cost. Reuse does not count as compilation.
 PLAN-INDEX-ENTRIES includes cold observations and rejections. Hits and
@@ -127,20 +136,27 @@ Other counters are cumulative. All stay zero in the interpreter."
   (let ((state (engine-tier-state engine)))
     (flet ((count-of (reader)
              (if state (atomic-protocol:atomic-reference-value (funcall reader state)) 0)))
-      (multiple-value-bind (plans units plan-evictions unit-evictions entries preparations restores)
+      (multiple-value-bind (plans units plan-evictions unit-evictions entries preparations restores
+                            decisions probes peak)
           (if state
               (concurrency-protocol:with-lock ((tier-state-lock state))
-                (values (tier-state-plan-count state)
-                        (count-if #'identity (residency-slots (tier-state-unit-cache state)))
+                (values (residency-count (tier-state-plan-cache state))
+                        (residency-count (tier-state-unit-cache state))
                         (tier-state-plan-evictions state)
                         (tier-state-compilation-evictions state)
                         (tier-state-index-count state)
                         (tier-state-preparations state)
-                        (tier-state-restores state)))
-              (values 0 0 0 0 0 0 0))
+                        (tier-state-restores state)
+                        (tier-state-replacement-decisions state)
+                        (tier-state-replacement-probes state)
+                        (tier-state-max-replacement-probes state)))
+              (values 0 0 0 0 0 0 0 0 0 0))
         (multiple-value-bind (hits skips bypasses) (index-counts state)
           (list :cached-plans plans
                 :cached-compilations units
+                :replacement-decisions decisions
+                :replacement-probes probes
+                :max-replacement-probes peak
                 :plan-evictions plan-evictions
                 :compilation-evictions unit-evictions
                 :plan-bypasses bypasses
@@ -149,6 +165,7 @@ Other counters are cumulative. All stay zero in the interpreter."
                 :plan-index-skips skips
                 :plan-preparations preparations
                 :plan-restores restores
+                :immutable-plan-reuses restores
                 :region-cache-entries (region-cache-occupancy (and state (tier-state-region-cache state)))
                 :region-cache-hits (count-of #'tier-state-cache-hits)
                 :region-cache-misses (count-of #'tier-state-cache-misses)

@@ -17,8 +17,7 @@
   ;; (runnerless loop unit) or a published translation.
   (promotion (atomic-protocol:make-atomic-reference :value 8)))
 
-(defstruct (span (:include region))
-  ops tail max-local)
+(defstruct (span-state (:include region)) spec)
 
 (defconstant +loop-length+ 64)
 
@@ -45,6 +44,7 @@
   dependencies (extra-depth 0) region-p exits)
 
 (defstruct resident
+  index
   (score (atomic-protocol:make-atomic-reference :value 1)))
 
 (defstruct (translation (:include resident))
@@ -64,7 +64,10 @@
 (defstruct admission-ticket)
 
 (defstruct (plan (:include resident))
-  owner spans candidate)
+  owner spans candidate
+  ;; A published directory and its pages never change. Only promotion
+  ;; state inside each page is mutable, and only within this residency.
+  (span-states (atomic-protocol:make-atomic-reference :value nil)))
 
 (defun decode-op (node)
   "Only nontrapping operations. Each handler takes RUN, ACT and its
@@ -166,22 +169,17 @@ instructions have no entry, so even partial execution resumes precisely."
                              (some #'region-instruction-p code))))))))
 
 (defun activate-plan (entry template)
-  ;; The position vector and all promotion/profile state are private
-  ;; to this residency. An evicted plan can still be in a live frame.
-  (flet ((activate-span (spec)
-           (when spec
-             (make-span :ops (span-spec-ops spec) :tail (span-spec-tail spec)
-                        :max-local (span-spec-max-local spec)))))
-    (let ((spans (plan-template-spans template))
-          (size (plan-template-size template)))
-      (make-plan :owner entry
-                 :spans (when spans (map 'simple-vector #'activate-span spans))
-                 :candidate (when size
-                              (make-candidate
-                               :code (plan-entry-code entry)
-                               :size size :loop-p (eq :loop (plan-entry-context entry))
-                               :profile (when (plan-template-profile-p template)
-                                          (make-edge-profile))))))))
+  ;; A live frame may keep this residency after eviction. Only immutable
+  ;; data can be shared with the next one.
+  (let ((size (plan-template-size template)))
+    (make-plan :owner entry
+               :spans (plan-template-spans template)
+               :candidate (when size
+                            (make-candidate
+                             :code (plan-entry-code entry)
+                             :size size :loop-p (eq :loop (plan-entry-context entry))
+                             :profile (when (plan-template-profile-p template)
+                                        (make-edge-profile)))))))
 
 (defun note-reuse (entry)
   ;; Approximate under contention. A late hit only touches the old version.
@@ -190,22 +188,53 @@ instructions have no entry, so even partial execution resumes precisely."
     (when (< n 31)
       (atomic-protocol:atomic-reference-compare-and-set score n (1+ n)))))
 
-(defun insertion-slot (cache age-every)
-  "Under the tier lock. Five aging passes erase any inactive score.
-Use the lowest slot to break ties, independently of EQ hashes."
-  (let ((slots (residency-slots cache)))
-    (or (position nil slots)
+(defun sample-victim (cache probes)
+  ;; Spread the sample across nonadjacent slots. The stride and the two
+  ;; sample sizes are odd, so every slot gets a turn as the first one
+  ;; in these power-of-two caches. Age just that slot to avoid erasing
+  ;; evidence of reuse faster when sampling more candidates.
+  (let ((slots (residency-slots cache))
+        (i (residency-cursor cache))
+        (least 32)
+        victim)
+    (dotimes (j probes)
+      (let* ((entry (svref slots i))
+             (score (resident-score entry))
+             (n (atomic-protocol:atomic-reference-value score)))
+        (when (< n least) (setf least n victim entry))
+        (when (zerop j)
+          (atomic-protocol:atomic-reference-compare-and-set score n (ash n -1)))
+        (setf i (mod (+ i 13) (length slots)))))
+    (setf (residency-cursor cache) i)
+    victim))
+
+(defun install-resident (state cache entry sample-size)
+  "Under the tier lock, consume a free slot or replace one sampled victim."
+  (let* ((slots (residency-slots cache))
+         (free (residency-free cache))
+         (probes (if free 1 sample-size))
+         (old (unless free (sample-victim cache probes)))
+         (index (or free (resident-index old))))
+    (if free
         (progn
-          (when (= (incf (residency-pressure cache)) age-every)
-            (setf (residency-pressure cache) 0)
-            (loop for entry across slots do
-              (atomic-protocol:atomic-reference-update
-               (resident-score entry) (lambda (n) (ash n -1)))))
-          (loop with best = 32 with index = 0
-                for entry across slots for i from 0
-                for n = (atomic-protocol:atomic-reference-value (resident-score entry))
-                when (< n best) do (setf best n index i)
-                finally (return index))))))
+          (setf (residency-free cache) (svref slots free))
+          (incf (residency-count cache)))
+        (setf (resident-index old) nil))
+    (setf (resident-index entry) index
+          (svref slots index) entry)
+    (incf (tier-state-replacement-decisions state))
+    (incf (tier-state-replacement-probes state) probes)
+    (setf (tier-state-max-replacement-probes state)
+          (max probes (tier-state-max-replacement-probes state)))
+    old))
+
+(defun release-resident (cache entry)
+  ;; Independent removal only. A displaced slot is already in use.
+  (let ((index (resident-index entry)))
+    (setf (svref (residency-slots cache) index) (residency-free cache)
+          (residency-free cache) index
+          (resident-index entry) nil)
+    (decf (residency-count cache))))
 
 (defun forget-region (state region capacity-p)
   "Detach any translation from the unit cache and retire the promotion slot."
@@ -213,52 +242,46 @@ Use the lowest slot to break ties, independently of EQ hashes."
          (entry (atomic-protocol:atomic-reference-value slot)))
     (atomic-protocol:atomic-reference-swap slot nil)
     (when (translation-p entry)
-      (let ((slots (residency-slots (tier-state-unit-cache state))))
-        (setf (svref slots (position entry slots)) nil))
+      (release-resident (tier-state-unit-cache state) entry)
       (when capacity-p (incf (tier-state-compilation-evictions state))))))
 
-(defun publish-decision (entry decision)
+(defun publish-decision (entry decision &optional (delay 9))
   ;; Every change holds the tier lock then one stripe. Readers can
   ;; therefore use either lock, including ownership checks by compilers.
   (concurrency-protocol:with-lock ((plan-stripe-lock (plan-entry-stripe entry)))
-    ;; Demand the same evidence as a new arrival under pressure.
-    ;; Immediate reactivation would cycle a scan through all hot slots.
-    (when (eq decision :retired) (setf (plan-entry-wait entry) 9))
+    (when (eq decision :retired) (setf (plan-entry-wait entry) delay))
     (setf (plan-entry-decision entry) decision)))
 
 (defun remove-plan (state plan capacity-p &optional (decision :retired))
-  (decf (tier-state-plan-count state))
   (when (plan-candidate plan)
     (forget-region state (plan-candidate plan) capacity-p))
-  (when (plan-spans plan)
-    (loop for span across (plan-spans plan) when span do
-      (forget-region state span capacity-p)))
+  (let ((pages (atomic-protocol:atomic-reference-swap (plan-span-states plan) nil)))
+    (when pages
+      (loop for page across pages when page do
+        (loop for region across page when region do
+          (forget-region state region capacity-p)))))
   (when capacity-p (incf (tier-state-plan-evictions state)))
-  (publish-decision (plan-owner plan) decision))
+  ;; A recurring scan can repeatedly displace hot plans. Require more
+  ;; visits to return after sustained turnover. The bounded countdown
+  ;; still lets a loop warm up at its backedge within a single call.
+  (let ((n (tier-state-plan-evictions state)))
+    (publish-decision (plan-owner plan) decision
+                      (cond ((>= n (* 32 +plan-limit+)) 1023)
+                            ((>= n (* 2 +plan-limit+)) 127)
+                            (t 9)))))
 
 (defun install-plan (state plan)
-  (let* ((cache (tier-state-plan-cache state))
-         (slots (residency-slots cache))
-         ;; Many short-lived blocks can be admitted by a single request.
-         (i (insertion-slot cache 64))
-         (old (svref slots i)))
+  (let ((old (install-resident state (tier-state-plan-cache state) plan 5)))
     (when old (remove-plan state old t))
-    (setf (svref slots i) plan)
-    (incf (tier-state-plan-count state))
     (publish-decision (plan-owner plan) plan)))
 
 (defun install-translation (state region runner)
-  (let* ((cache (tier-state-unit-cache state))
-         (slots (residency-slots cache))
-         ;; A compiled newcomer already demonstrated sustained execution.
-         ;; Let it compete with saturated slots from an earlier phase.
-         (i (insertion-slot cache 4))
-         (old (svref slots i))
-         (entry (make-translation :region region :runner runner)))
+  ;; Sample more candidates in the smaller cache of generated units.
+  (let* ((entry (make-translation :region region :runner runner))
+         (old (install-resident state (tier-state-unit-cache state) entry 7)))
     (when old
       (atomic-protocol:atomic-reference-swap (region-promotion (translation-region old)) 8)
       (incf (tier-state-compilation-evictions state)))
-    (setf (svref slots i) entry)
     (atomic-protocol:atomic-reference-swap (region-promotion region) entry)))
 
 (defun find-plan-entry (stripe context code)
@@ -293,7 +316,7 @@ Use the lowest slot to break ties, independently of EQ hashes."
                 (let* ((tables (plan-stripe-tables stripe))
                        (entry (make-plan-entry
                                :code code :stripe stripe :context context
-                               :wait (if (= (tier-state-plan-count state) +plan-limit+) 8 0))))
+                               :wait (if (null (residency-free (tier-state-plan-cache state))) 8 0))))
                   (unless old (incf (tier-state-index-count state)))
                   (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
                     (let ((table (or (gethash context tables)
@@ -302,26 +325,30 @@ Use the lowest slot to break ties, independently of EQ hashes."
                       (setf (gethash code table) entry (svref slots i) entry)))
                   (return)))))))
 
-(defun probe-plan (stripe context code)
+(defun probe-plan (*probe-stripe* *probe-context* *probe-code*)
+  ;; Bind lookup inputs for the synchronous lock callback. Its body
+  ;; now has no captured variables, avoiding a heap closure per label.
+  ;; Nested calls and unwinds automatically restore the outer bindings.
+  (declare (special *probe-stripe* *probe-context* *probe-code*))
   ;; Only cold observations, reactivation and guarded negatives need
   ;; more work. An existing loop may retry at its next backedge.
-  (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
-    (let* ((entry (find-plan-entry stripe context code))
+  (concurrency-protocol:with-lock ((plan-stripe-lock *probe-stripe*))
+    (let* ((entry (find-plan-entry *probe-stripe* *probe-context* *probe-code*))
            (decision (and entry (plan-entry-decision entry))))
       (cond ((plan-p decision)
-             (incf (plan-stripe-hits stripe))
+             (incf (plan-stripe-hits *probe-stripe*))
              decision)
             ((null entry)
-             (incf (plan-stripe-bypasses stripe))
+             (incf (plan-stripe-bypasses *probe-stripe*))
              :missing)
             ((null decision)
-             (incf (plan-stripe-skips stripe))
-             (incf (plan-stripe-bypasses stripe))
+             (incf (plan-stripe-skips *probe-stripe*))
+             (incf (plan-stripe-bypasses *probe-stripe*))
              nil)
             ((or (plusp (plan-entry-wait entry)) (admission-ticket-p decision))
              (when (plusp (plan-entry-wait entry)) (decf (plan-entry-wait entry)))
-             (incf (plan-stripe-bypasses stripe))
-             (and (eq context :loop) :retry))
+             (incf (plan-stripe-bypasses *probe-stripe*))
+             (and (eq *probe-context* :loop) :retry))
             (t (values entry decision))))))
 
 (defun bypass-entry (entry &optional guard)
@@ -402,11 +429,39 @@ from the real stack and push surviving outputs using normal stack growth."
   (declare (ignore state))
   (eq plan (plan-entry-decision (plan-owner plan))))
 
+(defconstant +span-page-size+ 16)
+
+(defun add-span-state (root pages i j spec)
+  ;; Called under the tier lock. Copy only the directory and the affected
+  ;; page of pointers. All existing promotion state keeps its identity.
+  (let* ((new (if pages (copy-seq pages)
+                  (make-array (ceiling +plan-length+ +span-page-size+) :initial-element nil)))
+         (old (svref new i))
+         (page (if old (copy-seq old) (make-array +span-page-size+ :initial-element nil)))
+         (region (make-span-state :spec spec)))
+    (setf (svref page j) region (svref new i) page)
+    (atomic-protocol:atomic-reference-swap root new)
+    region))
+
+(defun span-promotion-state (state plan pos spec)
+  ;; A compiled hit needs only one snapshot. First use must recheck
+  ;; membership and the latest page after acquiring the tier lock.
+  (multiple-value-bind (i j) (floor pos +span-page-size+)
+    (let ((root (plan-span-states plan)))
+      (flet ((lookup (pages)
+               (let ((page (and pages (svref pages i))))
+                 (and page (svref page j)))))
+        (or (lookup (atomic-protocol:atomic-reference-value root))
+            (concurrency-protocol:with-lock ((tier-state-lock state))
+              (when (owned-p state plan)
+                (let ((pages (atomic-protocol:atomic-reference-value root)))
+                  (or (lookup pages) (add-span-state root pages i j spec))))))))))
+
 (defun promotion-delay (plan region)
   ;; Spans warming alongside a candidate will go idle if it compiles.
   ;; Do not compile those fragments earlier than the enclosing body.
   (let* ((candidate (plan-candidate plan))
-         (size (if candidate (candidate-size candidate) (length (span-ops region)))))
+         (size (if candidate (candidate-size candidate) (length (span-spec-ops (span-state-spec region))))))
     (* 2 (max 0 (- size 24)))))
 
 (defun reserve-promotion (state plan region initial-p)
@@ -462,8 +517,7 @@ from the real stack and push surviving outputs using normal stack growth."
           ((plan-spans plan)
            (atomic-protocol:atomic-reference-swap (region-promotion region) guard))
           (t
-           (let ((slots (residency-slots (tier-state-plan-cache state))))
-             (setf (svref slots (position plan slots)) nil))
+           (release-resident (tier-state-plan-cache state) plan)
            (remove-plan state plan nil (and guard (loop-unit-dependencies guard)))))))
 
 (defun region-key (form unit act)
@@ -543,7 +597,7 @@ clear only our own ticket. Retirement permanently ends plan ownership."
          (multiple-value-bind (form unit transient)
              (if (candidate-p region)
                  (candidate-form region act)
-                 (span-form (span-ops region)))
+                 (span-form (span-spec-ops (span-state-spec region))))
            (multiple-value-bind (function hit)
                (when form (region-function state form unit act))
              (concurrency-protocol:with-lock ((tier-state-lock state))
@@ -593,18 +647,20 @@ clear only our own ticket. Retirement permanently ends plan ownership."
 The next loop iteration refreshes ISP before any stop or trapping op."
   (let* ((spans (plan-spans plan))
          (pos (label-pos label))
-         (span (and (< pos (length spans)) (svref spans pos))))
-    (when (and span (< (span-max-local span) (length (act-locals act)))
-               (<= (length (span-ops span)) allowance))
-      (let* ((ops (span-ops span))
-             (runner (and (tier-state-compile-p state) (generated-runner state plan span act))))
+         (spec (and (< pos (length spans)) (svref spans pos))))
+    (when (and spec (< (span-spec-max-local spec) (length (act-locals act)))
+               (<= (length (span-spec-ops spec)) allowance))
+      (let* ((ops (span-spec-ops spec))
+             (region (and (tier-state-compile-p state)
+                          (span-promotion-state state plan pos spec)))
+             (runner (and region (generated-runner state plan region act))))
         (if runner
             (funcall runner run act)
             (loop for entry across ops do
               (funcall (decoded-handler entry) run act (decoded-operand entry))))
         (decf (run-countdown run) (length ops))
         (incf (label-pos label) (length ops))
-        (setf (label-rest label) (span-tail span))
+        (setf (label-rest label) (span-spec-tail spec))
         (atomic-protocol:atomic-reference-update
          (if runner (tier-state-generated state) (tier-state-prepared state)) #'1+)
         t))))

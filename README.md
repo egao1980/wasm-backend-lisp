@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. Version 0.17.0 indexes instruction sequences and retains decoded plans in both opt-in tiers. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. Version 0.18.0 adds constant-time cache slot selection and immutable decoded plans in both opt-in tiers. The default remains `:interpreter`.
 
 | Tier | What it does |
 |---|---|
@@ -112,11 +112,17 @@ The compiled tier estimates cost by body size. Each instruction above 24 adds tw
 
 Each opt-in engine indexes up to 1,024 instruction sequences, including known misses, with at most 128 active plans and 64 active generated units. The index uses instruction list identity and context. Repeated entries can find a plan or skip an unsuitable sequence directly. Inside a plan the instruction position selects the prepared group. Each engine has its own index. A fresh parse starts a new sequence even if the optional region cache can reuse generated code.
 
-On eviction the index can keep decoded operands and handlers. Reactivation builds fresh execution state and rechecks dependencies. New plans normally need a second visit. Under pressure, admission and restoration require more visits to avoid displacing hot code. A loop backedge counts as another visit, so a long loop can compile during its first invocation.
+An evicted plan can keep its decoded operations, operands and position vector in the index. Restoring it shares this immutable data. Each active version owns its mutable promotion and profiling state, so a paused frame can still refer to an earlier version. Compiled span state is created on demand. Dependencies are checked again before generated code runs.
+
+New plans normally need a second visit. An evicted plan skips nine visits before it becomes eligible again. After 256 plan evictions, newly retired entries skip 127 visits. After 4,096 they skip 1,023. This limits repeated admission when execution cycles through more plans than the cache can hold. Loop backedges count as visits.
 
 In `execution-statistics`, `:plan-index-hits` counts direct positive lookups and `:plan-index-skips` counts known negative lookups. `:plan-restores` counts reactivations using saved decoding. `:plan-preparations` counts full analyses including rejections. `:plan-index-entries` reports current occupancy. See the [mixed Brotli comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#indexed-execution-plans).
 
-Both caches age reuse counts under insertion pressure. Victims have the lowest score, with a fixed slot order for ties. The initial promotion budget allows up to 64 fast attempts after eight eligible visits. Later attempts start at 384 eligible visits. Since 0.15.1 the threshold rises to 1,536 after eight capacity evictions of compiled units and 6,144 after sixteen. These thresholds apply to new countdowns for the rest of the engine's lifetime. They reduce repeated compilation when the working set exceeds the cache. A new hot loop can still compile during a single invocation. Time, garbage collection and hash table iteration order do not decide what gets compiled.
+An installation takes a free slot directly. When full, the engine checks five candidates for a plan or seven for a generated unit, with a stride of 13 slots. The first lowest score wins. It halves the first candidate's score and rotates the starting slot. This gives every slot a turn without scanning or aging the full cache. The bound applies to selecting a slot. Detaching a plan still retires its dependent generated units.
+
+Inspect `:replacement-decisions`, `:replacement-probes` and `:max-replacement-probes` to see the number of selections, total slots checked and maximum slots checked per selection. The counters include both caches and count a free slot as one probe. `:immutable-plan-reuses` counts restorations that share the retained decoding.
+
+The initial promotion budget allows up to 64 fast attempts after eight eligible visits. Later attempts start at 384 eligible visits. Since 0.15.1 the threshold rises to 1,536 after eight capacity evictions of compiled units and 6,144 after sixteen. These thresholds apply to new countdowns for the rest of the engine's lifetime. They reduce repeated compilation when the working set exceeds the cache. A new hot loop can still compile during a single invocation. Time, garbage collection and hash table iteration order do not decide what gets compiled.
 
 Use `execution-statistics` to distinguish current occupancy from total work. `:cached-plans` and `:cached-compilations` show what is resident now. `:plan-evictions` and `:compilation-evictions` count capacity removals. `:plan-bypasses` includes lookups that skip admission. The cumulative `:compilations` count can exceed 64.
 

@@ -80,3 +80,42 @@
       (dotimes (n 3) (assert (equal (list (+ k n)) (invoke i saved (list n))))))
     (ok (<= 1 (fifth (index-counts i)) 1024))
     (ok (equal '(1030) (invoke i saved '(1))))))
+
+(defun replacement-stats (instance)
+  (let ((stats (wasm-backend-lisp:execution-statistics (instance-engine instance))))
+    (loop for key in '(:replacement-decisions :replacement-probes
+                       :max-replacement-probes :immutable-plan-reuses)
+          collect (getf stats key -1))))
+
+(deftest replacement-interpreter-is-inert
+  (let ((i (adaptive-instance :interpreter)))
+    (indexed-add-scan i)
+    (ok (equal '(0 0 0 0) (replacement-stats i)))))
+
+(defun check-bounded-replacement (tier)
+  (let ((i (adaptive-instance tier)))
+    (ok (equal '(0 0 0 0) (replacement-stats i)))
+    (indexed-add-scan i)
+    (let ((before (replacement-stats i)))
+      (indexed-add-scan i)
+      (indexed-add-scan i)
+      (let ((after (replacement-stats i))
+            (stats (wasm-backend-lisp:execution-statistics (instance-engine i))))
+        (destructuring-bind (decisions probes peak reuses) after
+          (ok (plusp (getf stats :plan-evictions)))
+          (ok (> decisions (first before)))
+          (ok (>= decisions (+ (getf stats :plan-evictions)
+                               (getf stats :compilation-evictions))))
+          (ok (<= 1 peak 8))
+          (ok (<= 1 decisions probes (* decisions peak)))
+          (ok (> reuses (fourth before)))
+          (ok (= reuses (getf stats :plan-restores)))
+          (ok (<= 1 (getf stats :cached-plans) 128))
+          (ok (<= 0 (getf stats :cached-compilations) 64))
+          (ok (<= 1 (getf stats :plan-index-entries) 1024)))
+        (list after (index-counts i) (adaptive-stats i))))))
+
+(deftest replacement-work-and-replay
+  (dolist (tier '(:predecoded :compiled))
+    (ok (equal (check-bounded-replacement tier)
+               (check-bounded-replacement tier)))))

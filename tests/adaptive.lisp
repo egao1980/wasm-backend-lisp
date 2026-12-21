@@ -81,6 +81,21 @@
   (ok (equal (adaptive-hot-phases) (adaptive-hot-phases))
       "same serial trace yields identical counters"))
 
+(deftest adaptive-sustained-churn
+  (let ((i (adaptive-instance :compiled)))
+    ;; Every body clears the original warmup threshold. Once evictions
+    ;; accumulate, repeated short phases must stop generating new code.
+    (dotimes (pass 2)
+      (dotimes (k 96)
+        (let ((f (instance-export i (format nil "add~D" k))))
+          (dotimes (n 512)
+            (assert (equal (list (+ k n)) (invoke i f (list n)))))))
+      (let ((stats (adaptive-stats i)))
+        (ok (<= (second stats) 64))
+        (ok (<= 65 (sixth stats) 80))))
+    (ok (equal '(20000) (invoke i "work" '(20000))))
+    (ok (plusp (loop-metric i :loop-iterations)))))
+
 (deftest adaptive-live-edits
   (let* ((i (adaptive-instance :compiled)) (a (adaptive-instance :interpreter))
          (saved (instance-export i "work")) (inc (instance-export i "inc")))

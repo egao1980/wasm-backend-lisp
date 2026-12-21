@@ -303,8 +303,9 @@ from the real stack and push surviving outputs using normal stack growth."
   (eq plan (gethash (plan-code plan) (tier-state-plans state))))
 
 (defun reserve-promotion (state plan region fast-p)
-  ;; Eight visits at first. Once the engine has used its initial burst,
-  ;; require another 376 visits per region to amortize compilation.
+  ;; A full cache can keep cycling through the same short phases. After
+  ;; eight and sixteen capacity evictions, require more evidence. Cap
+  ;; the delay so a later hot loop can still compile in one invocation.
   (concurrency-protocol:with-lock ((tier-state-lock state))
     (when (owned-p state plan)
       ;; A sequence of one-shot calls is insufficient evidence of a hot
@@ -317,7 +318,12 @@ from the real stack and push surviving outputs using normal stack growth."
       (if (or (= (tier-state-compiling state) +compilation-limit+)
               (and fast-p (zerop (tier-state-fast-promotions state))))
           (progn
-            (atomic-protocol:atomic-reference-swap (region-promotion region) -376)
+            (let* ((evictions (tier-state-compilation-evictions state))
+                   (threshold (cond ((< evictions 8) 384)
+                                    ((< evictions 16) 1536)
+                                    (t 6144))))
+              ;; The fast countdown has already consumed eight visits.
+              (atomic-protocol:atomic-reference-swap (region-promotion region) (- 8 threshold)))
             nil)
           (progn
             (when fast-p (decf (tier-state-fast-promotions state)))

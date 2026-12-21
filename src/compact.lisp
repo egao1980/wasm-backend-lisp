@@ -21,7 +21,9 @@
              (member (subseq name 0 4) '("I32." "I64." "F32." "F64.") :test #'string=)))))
 
 (defparameter *compact-direct*
-  (map 'simple-bit-vector (lambda (op) (if (direct-op-p op) 1 0)) (compact-opcodes)))
+  ;; A NIL entry selects the node-based fallback. One indexed read gives
+  ;; both the opcode and its dispatch mode without changing shared tags.
+  (map 'simple-vector (lambda (op) (when (direct-op-p op) op)) (compact-opcodes)))
 
 (defun compact-control (run act op extra)
   (let* ((kind (case op
@@ -46,8 +48,7 @@ stack boundary and remaining fuel before each potentially trapping operation."
   (let* ((tags (the (simple-array (unsigned-byte 16) (*)) (compact-arm-tags arm)))
          (operands (the simple-vector (compact-arm-operands arm)))
          (end (length tags))
-         (ops (the simple-vector (compact-opcodes)))
-         (direct (the simple-bit-vector *compact-direct*))
+         (ops (the simple-vector *compact-direct*))
          (handlers (the simple-vector *compact-handlers*)))
     (loop for pos of-type fixnum from (label-pos label) below end
           for left of-type fixnum = (run-countdown run)
@@ -60,7 +61,7 @@ stack boundary and remaining fuel before each potentially trapping operation."
           do (setf (run-countdown run) (1- left)
                    (run-isp run) (run-sp run))
              (cond
-               ((zerop (sbit direct id))
+               ((null op)
                 (let ((node (unpack-position arm pos)))
                   (when (eq :jump (funcall (or (svref handlers id)
                                                (op-handler (instruction-op node)))

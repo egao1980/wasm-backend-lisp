@@ -40,6 +40,18 @@
       (trap 'wasm-integer-divide-by-zero)
       (sx (rem (ux a w) (ux b w)) w)))
 
+(defun shift-left-64 (a b)
+  ;; Constant width lets native compilers truncate before boxing.
+  (declare (type (signed-byte 64) a b))
+  (sx (ash a (logand b 63)) 64))
+
+(defun shift-right-unsigned-64 (a b)
+  (declare (type (signed-byte 64) a b))
+  ;; A nonzero logical shift clears the sign bit. A zero shift must
+  ;; preserve the original signed representation.
+  (let ((k (logand b 63)))
+    (if (zerop k) a (ash (ux a 64) (- k)))))
+
 (defun int-rotl (a k w)
   (let ((u (ux a w))
         (k (mod k w)))

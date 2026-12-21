@@ -149,7 +149,7 @@ throw caught below a host function (:catch)."
          (let ((*run* run)
                (*current-call* call)
                (*free-labels* nil)
-               (*spare-act* nil))
+               (*spare-acts* nil))
            (with-frame-restarts (run)
              (call-in-run run cell args)))
       (when (plusp (run-compact-dispatches run))

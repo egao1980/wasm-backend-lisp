@@ -21,9 +21,11 @@
   "An open block: KIND :body :block :loop :if or :else, CODE its instruction list,
 REST the tail at POS, HEIGHT the operand height a branch keeps, ARITY the values
 a branch carries. CATCHES: a try_table's catch clauses (a try_table is a :block
-with them), else NIL."
+with them), else NIL. PLAN: :UNKNOWN until the first lookup, then NIL or
+a position-indexed plan for CODE. Reset on a change of code, kept on a loop backedge."
   kind code rest (pos 0 :type fixnum) (height 0 :type fixnum) (arity 0 :type fixnum)
-  (catches nil))
+  (catches nil)
+  (plan :unknown))
 
 (defstruct (activation (:conc-name act-)
                        (:constructor make-act (cell instance func locals argstart base labels
@@ -140,6 +142,10 @@ exhausted, interrupted); the frame restarts come from the outermost call."
   "Link a fresh or fully reset label onto OUTER."
   (if *free-labels*
       (let* ((link *free-labels*) (label (car link)))
+        ;; The free list is local to a single engine call. Sibling blocks
+        ;; may reuse a plan only for the very same instruction list.
+        (unless (eq code (label-code label))
+          (setf (label-plan label) :unknown))
         (setf *free-labels* (cdr link)
               (cdr link) outer
               (label-kind label) kind
@@ -288,28 +294,33 @@ Only a handler that moved the program counter can suppress ADVANCE."
     nil))
 
 (defun interpret (run stop)
-  "Run RUN's frames until only STOP of them are left. The only interpreter loop:
-one countdown check per instruction (fuel, interrupt, breakpoints, stepping)."
+  "Run RUN's frames until only STOP of them are left. The only interpreter
+loop, checking fuel and the next poll before each instruction or span."
   (declare (type run run) (type fixnum stop))
-  (loop
-    (when (<= (run-depth run) stop)
-      (return nil))
-    (let* ((act (top-act run))
-           (label (first (act-labels act)))
-           (rest (label-rest label)))
-      (if (null rest)
-          (end-label run act label)
-          (let ((node (car rest))
-                (n (run-countdown run)))
-            (declare (type fixnum n))
-            (setf (run-isp run) (run-sp run))
-            (when (<= n 0)
-              (attend run act label node)
-              (setf n (run-countdown run)
-                    (run-isp run) (run-sp run)))
-            (setf (run-countdown run) (1- n))
-            (unless (dispatch-jump-p run act node)
-              (advance label)))))))
+  (let ((state (engine-tier-state (run-engine run))))
+    (loop
+      (when (<= (run-depth run) stop)
+        (return nil))
+      (let* ((act (top-act run))
+             (label (first (act-labels act)))
+             (rest (label-rest label)))
+        (if (null rest)
+            (end-label run act label)
+            (let ((node (car rest))
+                  (n (run-countdown run)))
+              (declare (type fixnum n))
+              (setf (run-isp run) (run-sp run))
+              (when (<= n 0)
+                (attend run act label node)
+                (setf n (run-countdown run)
+                      (run-isp run) (run-sp run)))
+              ;; ATTEND issues one instruction at a time for stops. A block
+              ;; must fit the entire allowance, including the next poll.
+              (unless (and state (>= n 3) (cddr rest)
+                           (label-plan label) (run-span state run act label n))
+                (setf (run-countdown run) (1- n))
+                (unless (dispatch-jump-p run act node)
+                  (advance label)))))))))
 
 (defun execute (run stop)
   "Run RUN's frames until only STOP of them are left. Owns the frames from STOP

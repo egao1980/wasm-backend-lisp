@@ -39,7 +39,38 @@ Published to the cl-stack registry. Name it in your system's `:depends-on` and r
 (asdf:load-system "wasm-backend-lisp")
 ```
 
-This package exports one thing, the engine class `lisp-engine`. Everything else you call is wasm-protocol's (nickname `stack-wasm`).
+Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-wasm`) to invoke, inspect and change the running module. The backend also exports `engine-max-array-length` and `execution-statistics`.
+
+## Execution tiers and the REPL
+
+Version 0.11.0 adds two opt-in execution tiers. Choose one when creating the engine. The default remains `:interpreter`.
+
+| Tier | What it does |
+|---|---|
+| `:interpreter` | Dispatches one instruction at a time. A good starting point for one-off calls and code dominated by memory or imports. |
+| `:predecoded` | Reuses resolved handlers and operands for straight-line groups of local and numeric instructions. |
+| `:compiled` | Starts with prepared groups and calls Common Lisp `compile` on the eighth eligible execution. Good candidates include repeated arithmetic inside loops. |
+
+```lisp
+(let* ((engine (make-instance 'wasm-backend-lisp:lisp-engine :execution-tier :compiled))
+       (app (stack-wasm:instantiate
+             engine (stack-wasm:read-wat
+                     "(module (func $bump (export \"bump\") (param i32) (result i32)
+                                local.get 0 i32.const 1 i32.add))")))
+       (saved (stack-wasm:instance-export app "bump")))
+  (dotimes (i 100) (assert (equal '(4) (stack-wasm:invoke app saved '(3)))))
+  (stack-wasm:redefine-fields app
+    "(func $bump (param i32) (result i32) local.get 0 i32.const 20 i32.add)")
+  (values (stack-wasm:invoke app saved '(3))
+          (wasm-backend-lisp:execution-statistics engine)))
+;; The saved export now returns (23).
+```
+
+Prepared code uses the original instruction list as its key. An active frame finishes its current body. Future calls use the replacement, even through a saved export. Stepping and breakpoints run at the original instruction positions. A group executes only when its entire length fits before the next interrupt poll and fuel boundary. Otherwise the interpreter advances one instruction at a time. Frame edits, traps, restarts and snapshots use the same live Wasm state.
+
+The engine handles local reads and writes, i32 constants, add, subtract, multiply, bitwise AND/OR/XOR and left shift, plus f32/f64 constants, add, subtract and multiply. Float results use the same bit-exact arithmetic as the interpreter. Calls, branches, memory operations and potentially trapping instructions retain ordinary dispatch.
+
+Each engine caches at most 128 instruction lists, inspects the first 256 positions of each, and attempts at most 64 compilations. Groups contain 4–32 instructions, or three instructions for a complete body. The cache lives with the engine. Counters report completed prepared groups (`:predecoded-runs`), generated groups (`:compiled-runs`) and successful compilations (`:compilations`). They count groups, so a single Wasm invocation can account for many runs. Short or unsupported code can show zero. See the [execution contract](EXECUTION-TIERS.md) and the [runnable tier comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compare-execution-tiers-at-the-repl).
 
 ## A first example
 

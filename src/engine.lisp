@@ -2,10 +2,24 @@
 
 ;;; Slice 4b: the interpreter (cl-stack docs/capabilities/wasm.md, "Slice 4b").
 
+(defstruct tier-state
+  "Optional, private to one engine. The lock protects plans and the compiler
+budget. Counters and published code use atomic references, including when
+several threads run the same body. None of this state is part of a snapshot."
+  compile-p
+  (plans (make-hash-table :test #'eq))
+  (lock (concurrency-protocol:make-lock))
+  (attempts 0)
+  (prepared (atomic-protocol:make-atomic-reference :value 0))
+  (generated (atomic-protocol:make-atomic-reference :value 0))
+  (compilations (atomic-protocol:make-atomic-reference :value 0)))
+
 (defclass lisp-engine (wasm-engine)
   ((calls :initform (atomic-protocol:make-atomic-reference :value '()) :reader engine-call-list)
    (breakpoints :initform (atomic-protocol:make-atomic-reference :value '())
                 :reader engine-breakpoint-list)
+   (execution-tier :initarg :execution-tier :initform :interpreter :reader execution-tier)
+   (tier-state :initform nil :reader engine-tier-state)
    (max-array-length :initarg :max-array-length :initform (expt 2 26)
                      :accessor engine-max-array-length
                      :documentation "The longest array array.new and array.new_default
@@ -15,7 +29,28 @@ WebAssembly 3.0 (SIMD, relaxed SIMD and garbage collection included), with its
 own frame stack and a live debugger (slice 5b). Initargs :max-depth and :fuel as
 wasm-engine, :max-array-length (default 2^26 elements) bounds array.new. CALLS
 and BREAKPOINTS are atomic references to lists (atomic-protocol): other threads
-read them."))
+read them. :execution-tier selects :interpreter (default), :predecoded
+(reuse prepared blocks) or :compiled (also compile hot numeric blocks)."))
+
+(defmethod initialize-instance :after ((engine lisp-engine) &key)
+  (let ((tier (execution-tier engine)))
+    (unless (member tier '(:interpreter :predecoded :compiled))
+      (error 'type-error :datum tier :expected-type '(member :interpreter :predecoded :compiled)))
+    (unless (eq tier :interpreter)
+      (setf (slot-value engine 'tier-state)
+            (make-tier-state :compile-p (eq tier :compiled))))))
+
+(defun execution-statistics (engine)
+  "Fresh plist of cumulative counts for this Lisp engine. PREDECODED-RUNS
+and COMPILED-RUNS count completed blocks, including each loop iteration's
+blocks. COMPILATIONS counts successful generated units. Individual counts
+are atomic and diagnostic only. All three stay zero in the interpreter."
+  (let ((state (engine-tier-state engine)))
+    (flet ((count-of (reader)
+             (if state (atomic-protocol:atomic-reference-value (funcall reader state)) 0)))
+      (list :predecoded-runs (count-of #'tier-state-prepared)
+            :compiled-runs (count-of #'tier-state-generated)
+            :compilations (count-of #'tier-state-compilations)))))
 
 (defmethod engine-capabilities ((engine lisp-engine))
   "Fuel, the debugger (#2) and snapshots (#3)."

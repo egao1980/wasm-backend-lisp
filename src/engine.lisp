@@ -9,11 +9,30 @@
                                                              (slots (make-array capacity :initial-element nil)))))
   slots (pressure 0))
 
+(defclass region-cache ()
+  ((capacity :initarg :capacity :initform 128 :reader region-cache-capacity)
+   (lock :initform (concurrency-protocol:make-lock) :reader region-cache-lock)
+   (entries :initform nil :accessor region-cache-entries)
+   (tail :initform nil :accessor region-cache-tail)
+   (size :initform 0 :accessor region-cache-size))
+  (:documentation "Explicit FIFO of reusable generated loops for compiled engines.
+:CAPACITY is a positive integer (default 128). Entries survive local eviction
+and may be kept in an idle saved image."))
+
+(defmethod initialize-instance :after ((cache region-cache) &key)
+  (check-type (slot-value cache 'capacity) (integer 1 *)))
+
+(defun region-cache-occupancy (cache)
+  (if cache
+      (concurrency-protocol:with-lock ((region-cache-lock cache))
+        (region-cache-size cache))
+      0))
+
 (defstruct tier-state
   "Optional, private to one engine. The lock protects membership and promotion
 reservations. Counters and published code use atomic references, including when
 several threads run the same body. None of this state is part of a snapshot."
-  compile-p
+  compile-p region-cache
   (plans (make-hash-table :test #'eq))
   (lock (concurrency-protocol:make-lock))
   (plan-cache (make-residency +plan-limit+))
@@ -25,6 +44,10 @@ several threads run the same body. None of this state is part of a snapshot."
   (plan-evictions 0)
   (compilation-evictions 0)
   (plan-bypasses 0)
+  (cache-hits (atomic-protocol:make-atomic-reference :value 0))
+  (cache-misses (atomic-protocol:make-atomic-reference :value 0))
+  (cache-evictions (atomic-protocol:make-atomic-reference :value 0))
+  (compilation-deferrals (atomic-protocol:make-atomic-reference :value 0))
   (prepared (atomic-protocol:make-atomic-reference :value 0))
   (generated (atomic-protocol:make-atomic-reference :value 0))
   (compilations (atomic-protocol:make-atomic-reference :value 0))
@@ -53,15 +76,18 @@ own frame stack and a live debugger (slice 5b). Initargs :max-depth and :fuel as
 wasm-engine, :max-array-length (default 2^26 elements) bounds array.new. CALLS
 and BREAKPOINTS are atomic references to lists (atomic-protocol): other threads
 read them. :execution-tier selects :interpreter (default), :predecoded
-(reuse prepared blocks) or :compiled (also compile hot numeric blocks)."))
+(reuse prepared blocks) or :compiled (also compile hot numeric blocks).
+:region-cache optionally shares generated loop functions in :compiled."))
 
-(defmethod initialize-instance :after ((engine lisp-engine) &key)
+(defmethod initialize-instance :after ((engine lisp-engine) &key region-cache)
+  (check-type region-cache (or null region-cache))
   (let ((tier (execution-tier engine)))
     (unless (member tier '(:interpreter :predecoded :compiled))
       (error 'type-error :datum tier :expected-type '(member :interpreter :predecoded :compiled)))
     (unless (eq tier :interpreter)
       (setf (slot-value engine 'tier-state)
-            (make-tier-state :compile-p (eq tier :compiled))))))
+            (make-tier-state :compile-p (eq tier :compiled)
+                             :region-cache (and (eq tier :compiled) region-cache))))))
 
 (defun execution-statistics (engine)
   "Fresh plist of diagnostic counts for this Lisp engine. PREDECODED-RUNS
@@ -73,7 +99,10 @@ backedges and NESTED-REGION-RUNS counts entries executing child loop code. LOOP-
 counts actual inline calls, including nested sites and calls preceding a
 partial exit. COMPILATIONS includes LOOP-COMPILATIONS. CACHED-PLANS and CACHED-COMPILATIONS
 measure current occupancy. Evictions count capacity removals, bypasses count
-declined plan lookups. Other counters are cumulative. All stay zero in the interpreter."
+declined plan lookups. REGION-CACHE-ENTRIES is shared occupancy. Each engine
+counts its own installed hits, missed lookups, capacity replacements and
+promotions deferred for estimated cost. Reuse does not count as compilation.
+Other counters are cumulative. All stay zero in the interpreter."
   (let ((state (engine-tier-state engine)))
     (flet ((count-of (reader)
              (if state (atomic-protocol:atomic-reference-value (funcall reader state)) 0)))
@@ -91,6 +120,11 @@ declined plan lookups. Other counters are cumulative. All stay zero in the inter
               :plan-evictions plan-evictions
               :compilation-evictions unit-evictions
               :plan-bypasses bypasses
+              :region-cache-entries (region-cache-occupancy (and state (tier-state-region-cache state)))
+              :region-cache-hits (count-of #'tier-state-cache-hits)
+              :region-cache-misses (count-of #'tier-state-cache-misses)
+              :region-cache-evictions (count-of #'tier-state-cache-evictions)
+              :compilation-deferrals (count-of #'tier-state-compilation-deferrals)
               :predecoded-runs (count-of #'tier-state-prepared)
               :compiled-runs (count-of #'tier-state-generated)
               :compilations (count-of #'tier-state-compilations)

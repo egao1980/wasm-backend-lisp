@@ -11,6 +11,8 @@
   op handler operand)
 
 (defstruct region
+  ;; Under the tier lock, credit for a completed negative countdown.
+  (visit-target 8)
   ;; A countdown, :BUSY, NIL (declined or retired), a guarded rejection
   ;; (runnerless loop unit) or a published translation.
   (promotion (atomic-protocol:make-atomic-reference :value 8)))
@@ -35,7 +37,7 @@
       :i32.le_s :i32.le_u :i32.ge_s :i32.ge_u) t)))
 
 (defstruct (candidate (:include region))
-  code loop-p profile)
+  code loop-p profile size)
 
 (defstruct loop-unit
   ;; Publish a fresh unit with its guards, never change a running version.
@@ -90,6 +92,21 @@ resolved operand. A binary handler accepts the original node."
         :i32.add :i32.sub :i32.mul :i32.and :i32.or :i32.xor :i32.shl)
        (decoded op (op-handler op) node)))))
 
+(defun count-candidate-nodes (code)
+  ;; Bound both recursion and the combined walk of all nested bodies.
+  (let ((size 0))
+    (labels ((visit (body depth)
+               (when (> depth 8) (return-from count-candidate-nodes +region-length+))
+               (dolist (node body)
+                 (when (>= (incf size) +region-length+)
+                   (return-from count-candidate-nodes +region-length+))
+                 (case (instruction-op node)
+                   (:loop (visit (instruction-body node) (1+ depth)))
+                   (:if (visit (instruction-body node) (1+ depth))
+                        (visit (instruction-else node) (1+ depth)))))))
+      (visit code 1)
+      size)))
+
 (defun prepare-plan (code compile-p)
   "Inspect only the bounded prefix. Interior positions and unsupported
 instructions have no entry, so even partial execution resumes precisely."
@@ -124,7 +141,7 @@ instructions have no entry, so even partial execution resumes precisely."
             (when (and compile-p (<= 1 size +region-length+))
               (let ((loop-p (member (instruction-op (nth (1- size) code)) '(:br :br_if))))
                 (when (or loop-p (and (<= size +loop-length+) (find :call code :key #'instruction-op)))
-                  (make-candidate :code code :loop-p (not (null loop-p))
+                  (make-candidate :code code :size (count-candidate-nodes code) :loop-p (not (null loop-p))
                                   :profile (when (and loop-p
                                                       (or (> size +loop-length+)
                                                           (some #'region-instruction-p code)))
@@ -302,7 +319,14 @@ from the real stack and push surviving outputs using normal stack growth."
 (defun owned-p (state plan)
   (eq plan (gethash (plan-code plan) (tier-state-plans state))))
 
-(defun reserve-promotion (state plan region fast-p)
+(defun promotion-delay (plan region)
+  ;; Spans warming alongside a candidate will go idle if it compiles.
+  ;; Do not compile those fragments earlier than the enclosing body.
+  (let* ((candidate (plan-candidate plan))
+         (size (if candidate (candidate-size candidate) (length (span-ops region)))))
+    (* 2 (max 0 (- size 24)))))
+
+(defun reserve-promotion (state plan region initial-p)
   ;; A full cache can keep cycling through the same short phases. After
   ;; eight and sixteen capacity evictions, require more evidence. Cap
   ;; the delay so a later hot loop can still compile in one invocation.
@@ -315,19 +339,30 @@ from the real stack and push surviving outputs using normal stack growth."
                  (< (edge-profile-backedges (candidate-profile region)) 4))
         (atomic-protocol:atomic-reference-swap (region-promotion region) 8)
         (return-from reserve-promotion nil))
-      (if (or (= (tier-state-compiling state) +compilation-limit+)
-              (and fast-p (zerop (tier-state-fast-promotions state))))
-          (progn
-            (let* ((evictions (tier-state-compilation-evictions state))
-                   (threshold (cond ((< evictions 8) 384)
-                                    ((< evictions 16) 1536)
-                                    (t 6144))))
-              ;; The fast countdown has already consumed eight visits.
-              (atomic-protocol:atomic-reference-swap (region-promotion region) (- 8 threshold)))
-            nil)
-          (progn
-            (when fast-p (decf (tier-state-fast-promotions state)))
-            (incf (tier-state-compiling state)))))))
+      (let* ((fast-p (plusp (tier-state-fast-promotions state)))
+             (evictions (tier-state-compilation-evictions state))
+             (base (cond (fast-p 8)
+                         ((< evictions 8) 384)
+                         ((< evictions 16) 1536)
+                         (t 6144)))
+             (delay (promotion-delay plan region))
+             (target (+ base delay))
+             (observed (if initial-p 8 (region-visit-target region))))
+        ;; Recheck pressure after a wait, crediting all earlier visits.
+        (cond ((< observed target)
+               (when (and initial-p (plusp delay))
+                 (atomic-protocol:atomic-reference-update
+                  (tier-state-compilation-deferrals state) #'1+))
+               (setf (region-visit-target region) target)
+               (atomic-protocol:atomic-reference-swap (region-promotion region)
+                                                      (- observed target))
+               nil)
+              ((= (tier-state-compiling state) +compilation-limit+)
+               (atomic-protocol:atomic-reference-swap (region-promotion region) 8)
+               nil)
+              (t
+               (when fast-p (decf (tier-state-fast-promotions state)))
+               (incf (tier-state-compiling state))))))))
 
 (defun candidate-form (candidate act)
   (let ((unit (make-loop-unit :code (candidate-code candidate)
@@ -349,38 +384,99 @@ from the real stack and push surviving outputs using normal stack growth."
            (remove-plan state plan nil)
            (remember-miss state (plan-code plan) guard)))))
 
-(defun promote-region (state plan region act fast-p ticket)
+(defun region-key (form unit act)
+  "Detach the validated lambda, preserving all sharing of lexical names
+and GO tags. A dotted pair identifies a fresh name and cannot occur in
+the original template. Reject unknown literals or quoted objects."
+  (when (and unit (loop-unit-loop-p unit) (null (loop-unit-dependencies unit)))
+    (let ((names (make-hash-table :test #'eq)))
+      (labels ((canonical (x)
+                 (cond ((consp x)
+                        (unless (and (listp (cdr x)) (not (eq (car x) 'quote)))
+                          (return-from region-key nil))
+                        (cons (canonical (car x)) (canonical (cdr x))))
+                       ((integerp x) x)
+                       ((symbolp x)
+                        (if (symbol-package x)
+                            x
+                            (or (gethash x names)
+                                (setf (gethash x names)
+                                      (cons :name (hash-table-count names))))))
+                       (t (return-from region-key nil)))))
+        ;; LOOP-CONTEXT-P already checked empty signatures, memory32 and
+        ;; the zero-arity outer block for ordinary whole-loop exits.
+        (list :loop-v1 (loop-unit-region-p unit) (loop-unit-cost unit)
+              (loop-unit-outer-p unit)
+              (loop for depth in (loop-unit-exits unit)
+                    for label = (nth depth (act-labels act))
+                    collect (list depth (label-kind label) (label-arity label)))
+              (canonical form))))))
+
+(defun cached-function (cache key)
+  (concurrency-protocol:with-lock ((region-cache-lock cache))
+    (cdr (assoc key (region-cache-entries cache) :test #'equal))))
+
+(defun remember-function (cache key function state)
+  ;; Do not hold this lock while lowering, compiling or installing. Two
+  ;; engines can compile the same miss. Only the first inserts into FIFO.
+  (concurrency-protocol:with-lock ((region-cache-lock cache))
+    (unless (assoc key (region-cache-entries cache) :test #'equal)
+      (let ((tail (list (cons key function))))
+        (if (region-cache-tail cache)
+            (setf (cdr (region-cache-tail cache)) tail)
+            (setf (region-cache-entries cache) tail))
+        (setf (region-cache-tail cache) tail)
+        (if (< (region-cache-size cache) (region-cache-capacity cache))
+            (incf (region-cache-size cache))
+            (progn
+              (pop (region-cache-entries cache))
+              (atomic-protocol:atomic-reference-update
+               (tier-state-cache-evictions state) #'1+)))))))
+
+(defun region-function (state form unit act)
+  (let* ((cache (tier-state-region-cache state))
+         (key (and cache (region-key form unit act))))
+    (when key
+      (let ((hit (cached-function cache key)))
+        (when hit (return-from region-function (values hit t)))
+        (atomic-protocol:atomic-reference-update (tier-state-cache-misses state) #'1+)))
+    (multiple-value-bind (function warnings failure)
+        (handler-case (cl:compile nil form)
+          (program-error () nil))
+      (declare (ignore warnings))
+      (when (and function (not failure))
+        (atomic-protocol:atomic-reference-update (tier-state-compilations state) #'1+)
+        (when (and unit (loop-unit-loop-p unit))
+          (atomic-protocol:atomic-reference-update (tier-state-loop-compilations state) #'1+))
+        (when (and unit (loop-unit-region-p unit))
+          (atomic-protocol:atomic-reference-update (tier-state-region-compilations state) #'1+))
+        (when key (remember-function cache key function state))
+        function))))
+
+(defun promote-region (state plan region act initial-p ticket)
   "Lower and compile outside the tier lock. If compilation unwinds,
 clear only our own ticket. Retirement permanently ends plan ownership."
-  (when (reserve-promotion state plan region fast-p)
+  (when (reserve-promotion state plan region initial-p)
     (unwind-protect
          (multiple-value-bind (form unit transient)
              (if (candidate-p region)
                  (candidate-form region act)
                  (span-form (span-ops region)))
-           (multiple-value-bind (function warnings failure)
-               (when form
-                 (handler-case (cl:compile nil form)
-                   (program-error () nil)))
-             (declare (ignore warnings))
-             (let ((runner (when (and function (not failure))
-                             (atomic-protocol:atomic-reference-update
-                              (tier-state-compilations state) #'1+)
-                             (when (and unit (loop-unit-loop-p unit))
-                               (atomic-protocol:atomic-reference-update
-                                (tier-state-loop-compilations state) #'1+))
-                             (when (and unit (loop-unit-region-p unit))
-                               (atomic-protocol:atomic-reference-update
-                                (tier-state-region-compilations state) #'1+))
-                             (when unit (setf (loop-unit-runner unit) function))
-                             (or unit function))))
-               (concurrency-protocol:with-lock ((tier-state-lock state))
-                 (when (and (owned-p state plan)
-                            (eq ticket (atomic-protocol:atomic-reference-value
-                                        (region-promotion region))))
-                   (if runner
-                       (progn (install-translation state region runner) runner)
-                       (progn (decline-promotion state plan region unit transient) nil)))))))
+           (multiple-value-bind (function hit)
+               (when form (region-function state form unit act))
+             (concurrency-protocol:with-lock ((tier-state-lock state))
+               (when (and (owned-p state plan)
+                          (eq ticket (atomic-protocol:atomic-reference-value
+                                      (region-promotion region))))
+                 (if function
+                     (let ((runner (or unit function)))
+                       (when unit (setf (loop-unit-runner unit) function))
+                       (install-translation state region runner)
+                       (when hit
+                         (atomic-protocol:atomic-reference-update
+                          (tier-state-cache-hits state) #'1+))
+                       runner)
+                     (progn (decline-promotion state plan region unit transient) nil))))))
       (concurrency-protocol:with-lock ((tier-state-lock state))
         (decf (tier-state-compiling state))
         (atomic-protocol:atomic-reference-compare-and-set (region-promotion region) ticket 8)))))

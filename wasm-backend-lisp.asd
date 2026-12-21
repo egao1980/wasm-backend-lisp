@@ -1,5 +1,5 @@
 (defsystem "wasm-backend-lisp"
-  :version "0.15.1"
+  :version "0.16.0"
   :description "WebAssembly interpreter in Common Lisp for wasm-protocol: live frames, traps as conditions with restarts, stepping, sessions saved as .wasm"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -56,7 +56,8 @@
                (:file "whole-loops")
                (:file "inline-calls")
                (:file "adaptive")
-               (:file "regions"))
+               (:file "regions")
+               (:file "persistent"))
   :perform (test-op (o c)
                     (unless (symbol-call :rove :run c)
                       (error "Tests failed: ~A" (component-name c)))))

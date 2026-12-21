@@ -55,9 +55,9 @@ CALL: the lisp-call of this run."
   (isp 0 :type fixnum)
   (step nil)
   (owners '())
-  (frames (make-array 64 :initial-element nil) :type simple-vector)
+  (frames (make-array 8 :initial-element nil) :type simple-vector)
   (depth 0 :type fixnum)
-  (stack (make-array 256 :initial-element nil) :type simple-vector)
+  (stack (make-array 16 :initial-element nil) :type simple-vector)
   (sp 0 :type fixnum))
 
 (defun grow-vector (vector)
@@ -130,6 +130,42 @@ exhausted, interrupted); the frame restarts come from the outermost call."
 
 ;;; Frames
 
+(defvar *free-labels* nil
+  "Recyclable label list cells, dynamically bound per outermost interpreter call.")
+
+(defvar *spare-act* nil
+  "One retired, unobserved activation per call. A frame view must never become live again.")
+
+(defun open-label (kind code height arity outer)
+  "Link a fresh or fully reset label onto OUTER."
+  (if *free-labels*
+      (let* ((link *free-labels*) (label (car link)))
+        (setf *free-labels* (cdr link)
+              (cdr link) outer
+              (label-kind label) kind
+              (label-code label) code
+              (label-rest label) code
+              (label-pos label) 0
+              (label-height label) height
+              (label-arity label) arity
+              (label-catches label) nil)
+        link)
+      (cons (make-label kind code height arity) outer)))
+
+(defun close-labels (act remaining)
+  "Retire the innermost labels up to, but excluding, the tail REMAINING."
+  (loop for link = (act-labels act) until (eq link remaining)
+        do (setf (act-labels act) (cdr link)
+                 (cdr link) *free-labels*
+                 *free-labels* link)))
+
+(defun retire-act (act)
+  (close-labels act nil)
+  ;; Debugger views rely on activation identity. Evaluations borrow a live
+  ;; frame's locals, so those arrays must never enter the cache either.
+  (unless (or (act-view act) (act-eval-p act))
+    (setf *spare-act* act)))
+
 (defun push-act (run cell entry-p)
   "Push a frame running CELL, its arguments taken from the operand stack (they
 stay there, below the frame's base). Over the depth bound:
@@ -145,19 +181,35 @@ the callee."
           (trap 'wasm-call-stack-exhausted)))
     (let* ((np (cell-nparams cell))
            (template (cell-locals cell))
-           (locals (make-array (+ np (length template))))
+           (size (+ np (length template)))
+           (spare *spare-act*)
+           (locals (if (and spare (= size (length (act-locals spare))))
+                       (act-locals spare)
+                       (make-array size)))
            (sp (run-sp run))
            (argstart (- sp np))
            (func (cell-func cell))
-           (nresults (cell-nresults cell)))
-      (replace locals (run-stack run) :start2 argstart :end2 sp)
-      (replace locals template :start1 np)
+           (nresults (cell-nresults cell))
+           (body (open-label :body (func-body func) argstart nresults nil)))
+      (setf *spare-act* nil)
+      (case np
+        (0)
+        (1 (setf (svref locals 0) (svref (run-stack run) argstart)))
+        (otherwise (replace locals (run-stack run) :start2 argstart :end2 sp)))
+      (unless (zerop (length template))
+        (replace locals template :start1 np))
       (when (= depth (length (run-frames run)))
         (setf (run-frames run) (grow-vector (run-frames run))))
       (setf (svref (run-frames run) depth)
-            (make-act cell (cell-instance cell) func locals argstart sp
-                      (list (make-label :body (func-body func) argstart nresults))
-                      entry-p nresults)
+            (if spare
+                (progn
+                  (setf (act-cell spare) cell (act-instance spare) (cell-instance cell)
+                        (act-func spare) func (act-locals spare) locals
+                        (act-argstart spare) argstart (act-base spare) sp
+                        (act-labels spare) body (act-entry-p spare) entry-p
+                        (act-nresults spare) nresults)
+                  spare)
+                (make-act cell (cell-instance cell) func locals argstart sp body entry-p nresults))
             (run-depth run) (1+ depth)))))
 
 (defun move-results (run height n)
@@ -165,7 +217,10 @@ the callee."
   (let ((sp (run-sp run))
         (stack (run-stack run)))
     (unless (= sp (+ height n))
-      (replace stack stack :start1 height :start2 (- sp n) :end2 sp)
+      (case n
+        (0)
+        (1 (setf (svref stack height) (svref stack (1- sp))))
+        (otherwise (replace stack stack :start1 height :start2 (- sp n) :end2 sp)))
       (setf (run-sp run) (+ height n)))))
 
 (defun pop-act (run act)
@@ -176,7 +231,8 @@ goes past its call."
     (setf (svref (run-frames run) depth) nil
           (run-depth run) depth)
     (unless (act-entry-p act)
-      (advance (first (act-labels (top-act run)))))))
+      (advance (first (act-labels (top-act run)))))
+    (retire-act act)))
 
 (defun branch (run act depth)
   "Branch to label DEPTH (0 innermost) of ACT. Returns :JUMP."
@@ -185,20 +241,19 @@ goes past its call."
     (move-results run (label-height target) (label-arity target))
     (case (label-kind target)
       (:loop
-       (setf (act-labels act) labels
-             (label-rest target) (label-code target)
+       (close-labels act labels)
+       (setf (label-rest target) (label-code target)
              (label-pos target) 0))
       (:body
-       (setf (act-labels act) labels)
        (pop-act run act))
       (t
-       (setf (act-labels act) (rest labels))
+       (close-labels act (rest labels))
        (advance (first (act-labels act)))))
     :jump))
 
 (defun end-label (run act label)
   "LABEL ran to its end: close it (free of fuel; not an instruction)."
-  (pop (act-labels act))
+  (close-labels act (cdr (act-labels act)))
   (if (eq (label-kind label) :body)
       (pop-act run act)
       (advance (first (act-labels act)))))
@@ -212,6 +267,25 @@ goes past its call."
 (defconstant +chunk+ 4096
   "Instructions a plain run goes between two ATTENDs: the latest an interrupt or a
 breakpoint added from another thread is seen.")
+
+(declaim (inline dispatch-jump-p))
+
+(defun dispatch-jump-p (run act node)
+  "Execute one instruction. Handle frequent locals and constants directly.
+Only a handler that moved the program counter can suppress ADVANCE."
+  (let ((op (instruction-op node)))
+    (flet ((argument () (first (instruction-args node))))
+      (case op
+        (:local.get (push-value run (svref (act-locals act) (idx-n (argument)))))
+        (:local.set (setf (svref (act-locals act) (idx-n (argument))) (pop-value run)))
+        (:local.tee (setf (svref (act-locals act) (idx-n (argument))) (peek-value run)))
+        ((:i32.const :i64.const) (push-value run (argument)))
+        (:f32.const (push-value run (make-wasm-float :f32 (argument))))
+        (:f64.const (push-value run (make-wasm-float :f64 (argument))))
+        (otherwise
+         (return-from dispatch-jump-p
+           (eq :jump (funcall (the function (op-handler op)) run act node))))))
+    nil))
 
 (defun interpret (run stop)
   "Run RUN's frames until only STOP of them are left. The only interpreter loop:
@@ -234,8 +308,7 @@ one countdown check per instruction (fuel, interrupt, breakpoints, stepping)."
               (setf n (run-countdown run)
                     (run-isp run) (run-sp run)))
             (setf (run-countdown run) (1- n))
-            (unless (eq :jump (funcall (the function (op-handler (instruction-op node)))
-                                       run act node))
+            (unless (dispatch-jump-p run act node)
               (advance label)))))))
 
 (defun execute (run stop)
@@ -362,7 +435,9 @@ ACT returns its results. Returns :JUMP."
         (move-results run (act-argstart act) (cell-nparams callee))
         (setf (svref (run-frames run) depth) nil
               (run-depth run) depth)
-        (push-act run callee (act-entry-p act))
+        (let ((entry-p (act-entry-p act)))
+          (retire-act act)
+          (push-act run callee entry-p))
         :jump)
       (progn (call-extern run callee)
         (branch run act (1- (length (act-labels act)))))))

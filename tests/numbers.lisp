@@ -132,6 +132,17 @@
   ;; (op args expected): EXPECTED a wasm value, compared by WASM-VALUE-EQUAL
   ;; (floats by bits), or :arithmetic-nan (an f64 arithmetic NaN).
   (list
+   ;; Halfway at the bottom of the subnormal range, and a carry into normal.
+   (list "f32.mul" (list (f32 #x80000001) (f32 #x3F000000)) (f32 #x80000000))
+   (list "f32.mul" (list (f32 #x00000003) (f32 #x3F000000)) (f32 #x00000002))
+   (list "f32.add" (list (f32 #x007FFFFF) (f32 #x00000001)) (f32 #x00800000))
+   (list "f64.mul" (list (f64 #x001FFFFFFFFFFFFF) (f64 #x3FE0000000000000))
+         (f64 #x0010000000000000))
+   ;; Spacing below 1 is half the spacing above it.
+   (list "f32.sub" (list (f32 #x3F800000) (f32 #x33000000)) (f32 #x3F800000))
+   (list "f32.sub" (list (f32 #x3F800000) (f32 #x33000001)) (f32 #x3F7FFFFF))
+   (list "f64.add" (list (f64 #x3FF0000000000000) (f64 1)) (f64 #x3FF0000000000000))
+   (list "f64.lt" (list (f64 #xFFF0000000000000) (f64 #xFFEFFFFFFFFFFFFF)) 1)
    ;; NaN results: the first NaN operand, quieted; else the positive canonical NaN
    (list "f32.add" (list (f32 #x7FA00001) (f32 #x3F800000)) (f32 #x7FE00001))
    (list "f32.add" (list (f32 #x3F800000) (f32 #xFFC12345)) (f32 #xFFC12345))

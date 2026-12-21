@@ -252,6 +252,26 @@ runs `wasm-backend-lisp/tests`: the `wg-2.0` suite and the `wg-3.0` files for th
 
 Demos: [cl-stack-demos `harness/wasm`](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm) (the debugger, stepping, interrupts, saving a session that Node and Wasmtime load) and [`harness/micro`](https://github.com/egao1980/cl-stack-demos/tree/main/harness/micro) (the cl-stack-micro WAT mode).
 
+## Interpreter benchmark
+
+Run [benchmark.lisp](benchmark.lisp) with SBCL from the checkout to measure the local backend. Run the same script by absolute path from a project pinned to an older backend to compare releases. The script prints the loaded version, checks the return bits, and reports the median CPU time of five warmed samples and the bytes allocated in that sample.
+
+```bash
+cl-repo run -- sbcl --no-userinit --no-sysinit --script benchmark.lisp
+```
+
+One run on Apple Silicon with SBCL 2.6.11 and wasm-protocol 0.18.0 gave these results. The two versions ran in separate processes. Startup and module instantiation are outside the timed region.
+
+| Workload | 0.10.0 ms | 0.10.1 ms | Speedup | Allocated MB before → after |
+|---|---:|---:|---:|---:|
+| 150,000 Lisp calls to an identity export | 69.90 | 51.34 | 1.36× | 496.5 → 141.5 |
+| 500,000 Wasm calls inside a loop | 105.54 | 92.52 | 1.14× | 119.9 → <0.1 |
+| 1,000,000 conditional blocks | 188.29 | 151.54 | 1.24× | 95.9 → <0.1 |
+| 100,000 f32 multiply and add pairs | 68.91 | 37.26 | 1.85× | 51.2 → 12.8 |
+| 100,000 f64 multiply and add pairs | 93.57 | 48.40 | 1.93× | 107.2 → 57.5 |
+
+The interpreter grows small initial stacks on demand and reuses block records and one retired activation within the current call. Debugger-visible activations retain their identity. Float addition and multiplication use integer significands and round once, keeping the same bit-level behavior across Lisps. Whole applications also pay for memory copies, host callbacks, and module loading, so their speedups will vary.
+
 ## License
 
 MIT

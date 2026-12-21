@@ -118,6 +118,37 @@
     (ok (equal '(("f" :call (:body 0 3))) (getf seen :where)) "stopped at the call of the host")
     (ok (equal '(()) (getf seen :operands)) "the host's argument was passed to it")))
 
+(deftest sibling-frames-reset-arguments-and-locals
+  (let ((i (inst "(module
+                   (func $dirty (param i32) (local i32)
+                     local.get 0 local.set 1)
+                   (func $read (param i32) (result i32) (local i32)
+                     local.get 0 local.get 1 i32.add)
+                   (func (export `run`) (result i32)
+                     i32.const 99 call $dirty i32.const 4 call $read))")))
+    (ok (equal (invoke i "run" nil) '(4)))))
+
+(deftest sibling-frames-have-distinct-lifetimes
+  (let* ((previous nil)
+         (observations nil)
+         (observe (host '() '()
+                        (lambda ()
+                          (let ((current (first (call-frames *current-call*))))
+                            (push (list (and previous (frame-live-p previous))
+                                        (frame-locals current)) observations)
+                            (setf previous current))
+                          (values))))
+         (i (inst "(module
+                    (import `h` `observe` (func $observe))
+                    (func $child (param i32) (local i32)
+                      call $observe i32.const 99 local.set 1)
+                    (func (export `run`)
+                      i32.const 3 call $child i32.const 4 call $child))"
+                  :imports (list (cons "h" (list (cons "observe" observe)))))))
+    (invoke i "run" nil)
+    (ok (equal observations '((nil (4 0)) (nil (3 0)))))
+    (ok (not (frame-live-p previous)))))
+
 (deftest frame-liveness
   (testing "after the call unwound"
     (let* ((i (chain-instance))

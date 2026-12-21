@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. Version 0.16.0 adds an optional persistent region cache and estimates compilation cost in `:compiled`. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. Version 0.17.0 indexes instruction sequences and retains decoded plans in both opt-in tiers. The default remains `:interpreter`.
 
 | Tier | What it does |
 |---|---|
@@ -110,7 +110,11 @@ The [Brotli demo](https://github.com/egao1980/cl-stack-demos/tree/main/harness/w
 
 The compiled tier estimates cost by body size. Each instruction above 24 adds two eligible visits to the base threshold. Spans in a candidate use its size so they wait while the enclosing loop warms up. `:compilation-deferrals` counts initial promotion attempts delayed for size.
 
-Each engine keeps at most 128 resident plans and 64 generated units. A bounded history of 256 recent misses records first sightings and rejected code. A plan normally needs a second visit. Once the plan cache fills, admission requires ten sightings while the entry stays in history. A loop backedge counts as another visit, so a long loop can compile during its first invocation.
+Each opt-in engine indexes up to 1,024 instruction sequences, including known misses, with at most 128 active plans and 64 active generated units. The index uses instruction list identity and context. Repeated entries can find a plan or skip an unsuitable sequence directly. Inside a plan the instruction position selects the prepared group. Each engine has its own index. A fresh parse starts a new sequence even if the optional region cache can reuse generated code.
+
+On eviction the index can keep decoded operands and handlers. Reactivation builds fresh execution state and rechecks dependencies. New plans normally need a second visit. Under pressure, admission and restoration require more visits to avoid displacing hot code. A loop backedge counts as another visit, so a long loop can compile during its first invocation.
+
+In `execution-statistics`, `:plan-index-hits` counts direct positive lookups and `:plan-index-skips` counts known negative lookups. `:plan-restores` counts reactivations using saved decoding. `:plan-preparations` counts full analyses including rejections. `:plan-index-entries` reports current occupancy. See the [mixed Brotli comparison](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#indexed-execution-plans).
 
 Both caches age reuse counts under insertion pressure. Victims have the lowest score, with a fixed slot order for ties. The initial promotion budget allows up to 64 fast attempts after eight eligible visits. Later attempts start at 384 eligible visits. Since 0.15.1 the threshold rises to 1,536 after eight capacity evictions of compiled units and 6,144 after sixteen. These thresholds apply to new countdowns for the rest of the engine's lifetime. They reduce repeated compilation when the working set exceeds the cache. A new hot loop can still compile during a single invocation. Time, garbage collection and hash table iteration order do not decide what gets compiled.
 

@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. The default remains `:interpreter`. In 0.20.0 the compact tier accepts the position-based reader from wasm-protocol 0.19.0.
+Choose an execution tier when creating the engine. The default remains `:interpreter`. In 0.21.0 the compact tier runs code directly from wasm-protocol 0.20.0.
 
 | Tier | What it does |
 |---|---|
@@ -61,9 +61,9 @@ Choose an execution tier when creating the engine. The default remains `:interpr
   (values instance (wasm-backend-lisp:execution-statistics engine)))
 ```
 
-Use both steps for a binary. The reader decodes defined functions into portable compact sequences. `compact-module` prepares the engine's 16-bit tags, operands and block signatures. It copies by position so the original portable sequences can be collected. Validation checks the prepared sequences directly. Global initializers and segment expressions keep their ordinary representation.
+Use both steps for a binary. The reader produces 16-bit tags, operands and block signatures. `compact-module` creates lightweight function wrappers for the debugger and shares the original arrays. Validation checks the same code by position. Each instance keeps its own mutable state. A live edit installs new code in the edited instance while active calls retain their previous bodies. Global initializers and segment expressions keep their ordinary representation.
 
-Ordinary WAT and existing modules remain valid inputs to `compact-module`. If you give an ordinary module directly to a compact engine, the instance keeps a reference to the original tree. Explicit inspection and debugger stops still expose ordinary instructions. See the [loading and validation measurements](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#direct-binary-loading-and-validation).
+Ordinary WAT and existing modules remain valid inputs to `compact-module`. If you give an ordinary module directly to a compact engine, the instance keeps a reference to the original tree. Explicit inspection and debugger stops still expose ordinary instructions. See the [loading and validation measurements](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#shared-compact-code).
 
 The counter `:compact-dispatches` records instructions handled directly, excluding interpreter fallbacks, and is published on return from the outermost call. A stopped frame keeps its old definition. New calls through a saved export see the replacement. See the [live edit and benchmarks](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compact-instructions-and-direct-dispatch).
 

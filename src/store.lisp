@@ -236,9 +236,14 @@ An inline use is a final singleton function type, computed once per use."
 
 ;;; Function cells
 
+(defstruct compact-entry func code locals)
+
+;; Publish the definition, code and local template together. The arities
+;; of a live cell cannot change under redefinition.
 (defclass lisp-function (function-extern)
   ((instance :initarg :instance :reader cell-instance)
    (func :accessor cell-func)
+   (compact :initform nil :accessor cell-compact)
    (idx :accessor cell-idx)
    (params :accessor cell-params)
    (results :accessor cell-results)
@@ -263,8 +268,24 @@ IDENTITY: the canonical-type of its type."))
             (cell-nresults cell) (length results)
             (cell-identity cell) (use-identity instance (func-type-use func))
             (cell-locals cell) (map 'simple-vector (lambda (local) (zero-value (cdr local)))
-                                    (func-locals func)))))
+                                    (func-locals func)))
+      (when (eq (execution-tier (instance-engine instance)) :compact)
+        (let ((entry (make-compact-entry
+                      :func func :locals (cell-locals cell)
+                      :code (if (typep func 'packed-func)
+                                (packed-code func)
+                                (pack-arm (func-body func))))))
+          (if (cell-compact cell)
+              (atomic-protocol:atomic-reference-update
+               (cell-compact cell) (constantly entry))
+              (setf (cell-compact cell)
+                    (atomic-protocol:make-atomic-reference :value entry)))))))
   cell)
+
+(declaim (inline current-compact-entry))
+(defun current-compact-entry (cell)
+  (let ((reference (cell-compact cell)))
+    (and reference (atomic-protocol:atomic-reference-value reference))))
 
 (defmethod extern-type-identity ((cell lisp-function))
   (cell-identity cell))

@@ -43,13 +43,29 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. Version 0.18.0 adds constant-time cache slot selection and immutable decoded plans in both opt-in tiers. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. The default remains `:interpreter`. Version 0.19.0 adds `:compact` for smaller retained code and direct dispatch.
 
 | Tier | What it does |
 |---|---|
 | `:interpreter` | Dispatches one instruction at a time. A good starting point for one-off calls and code dominated by imports. |
 | `:predecoded` | Reuses resolved handlers and operands for straight-line groups of local and numeric instructions. |
 | `:compiled` | Starts with prepared groups and calls Common Lisp `compile` after repeated use. Generated loops can complete many iterations between interrupt polls. Compilation time is part of the first call that reaches the threshold. |
+| `:compact` | Reads each operation and its operands by position. Runs until a branch, poll or end of the sequence. Keeps exact frame paths and fuel charges. |
+
+### Compact code
+
+```lisp
+(let* ((engine (make-instance 'wasm-backend-lisp:lisp-engine :execution-tier :compact))
+       (module (wasm-backend-lisp:compact-module (stack-wasm:read-wasm #p"app.wasm")))
+       (instance (stack-wasm:instantiate engine module)))
+  (values instance (wasm-backend-lisp:execution-statistics engine)))
+```
+
+Call `compact-module` before instantiation to let the original instruction tree become collectible. If you pass an ordinary module directly to a compact engine, the instance still references that module. The compact representation uses a 16-bit tag and an operand vector for each sequence, plus metadata for nested control and annotations. The loader still builds the decoded module first. Validation and inspection can allocate temporary instruction objects.
+
+The counter `:compact-dispatches` records instructions handled directly, excluding interpreter fallbacks, and is published on return from the outermost call. A stopped frame keeps its old definition. New calls through a saved export see the replacement. See the [live edit and benchmarks](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compact-instructions-and-direct-dispatch).
+
+### Compiled calls
 
 ```lisp
 (let* ((engine (make-instance 'wasm-backend-lisp:lisp-engine :execution-tier :compiled))

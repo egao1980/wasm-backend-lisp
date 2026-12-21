@@ -103,6 +103,46 @@ active, dropped when declarative."
          (init-memory instance new n)
          (drop-segment instance :data n))))))
 
+(defun read-compact-fields (instance module source)
+  (let ((originals (make-hash-table :test 'eq)))
+    (flet ((header (field)
+             (if (typep field 'packed-func)
+                 (let ((header (make-instance 'func :name (func-name field)
+                                                    :type-use (func-type-use field)
+                                                    :locals (func-locals field))))
+                   (setf (gethash header originals) field)
+                   header)
+                 field)))
+      (let ((context (make-instance 'wasm-module :name (module-name module)
+                                                 :fields (mapcar #'header (module-fields module)))))
+        (multiple-value-bind (new kind matches)
+            (read-wat-input source :module context :redefine t)
+          (unless (eq kind :fields)
+            (error 'wasm-access-error :message "not module fields" :object instance))
+          (values new (loop for (field . old) in matches
+                            collect (cons field (gethash old originals old)))))))))
+
+(defmethod redefine-fields ((instance lisp-instance) source &key replaces)
+  "The parser and validator both match exact classes. Parse against
+ordinary headers, then pair packed replacements with the actual old
+fields. The protocol still checks all live types and validates the change."
+  (let ((module (instance-module instance)))
+    (unless (some (lambda (x) (typep x 'packed-func)) (module-fields module))
+      (return-from redefine-fields (call-next-method)))
+    (unless (and (listp source) (every (lambda (x) (typep x 'wasm-node)) source))
+      (multiple-value-setq (source replaces)
+                           (read-compact-fields instance module source)))
+    (let ((packed (make-hash-table :test 'eq)))
+      (dolist (field source)
+        (when (typep field 'func)
+          (let ((old (cdr (assoc field replaces))))
+            (when (or (null old) (typep old 'packed-func))
+              (setf (gethash field packed) (compact-field field))))))
+      (flet ((replacement (field) (gethash field packed field)))
+        (call-next-method instance (mapcar #'replacement source)
+                          :replaces (loop for (new . old) in replaces
+                                          collect (cons (replacement new) old)))))))
+
 (defmethod engine-redefine-fields ((instance lisp-instance) fields replaces module)
   (let ((old-module (instance-module instance))
         (merged module))

@@ -47,7 +47,7 @@
   (act-func (live-act frame)))
 
 (defmethod frame-instruction ((frame lisp-frame))
-  (car (label-rest (first (act-labels (live-act frame))))))
+  (current-instruction (live-act frame)))
 
 (defmethod frame-path ((frame lisp-frame))
   (label-path (act-labels (live-act frame))))

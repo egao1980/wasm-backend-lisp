@@ -88,11 +88,13 @@ of RUN, to its owner."
 the body its cell holds now. Fuel is not refunded."
   (let* ((act (svref (run-frames run) index))
          (cell (act-cell act))
-         (func (cell-func cell))
+         (entry (current-compact-entry cell))
+         (func (if entry (compact-entry-func entry) (cell-func cell)))
+         (code (if entry (compact-entry-code entry) (func-body func)))
          (argstart (act-argstart act))
          (base (act-base act))
          (np (- base argstart))
-         (template (cell-locals cell))
+         (template (if entry (compact-entry-locals entry) (cell-locals cell)))
          (locals (make-array (+ np (length template)))))
     (unwind-run run (1+ index) base)
     (replace locals (run-stack run) :start2 argstart :end2 base)
@@ -100,7 +102,7 @@ the body its cell holds now. Fuel is not refunded."
     (setf (act-locals act) locals
           (act-func act) func
           (act-nresults act) (cell-nresults cell)
-          (act-labels act) (list (make-label :body (func-body func) argstart
+          (act-labels act) (list (make-label :body code argstart
                                              (cell-nresults cell))))))
 
 (defun return-act (run index values)
@@ -150,6 +152,10 @@ throw caught below a host function (:catch)."
                (*spare-act* nil))
            (with-frame-restarts (run)
              (call-in-run run cell args)))
+      (when (plusp (run-compact-dispatches run))
+        (atomic-protocol:atomic-reference-update
+         (engine-compact-count engine)
+         (lambda (n) (+ n (run-compact-dispatches run)))))
       (setf (call-finished call) t)
       (atomic-protocol:atomic-reference-update
        calls (lambda (list) (remove call list :test #'eq :count 1))))))

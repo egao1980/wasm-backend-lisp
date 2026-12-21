@@ -90,6 +90,7 @@ several threads run the same body. None of this state is part of a snapshot."
    (breakpoints :initform (atomic-protocol:make-atomic-reference :value '())
                 :reader engine-breakpoint-list)
    (execution-tier :initarg :execution-tier :initform :interpreter :reader execution-tier)
+   (compact-count :initform nil :reader engine-compact-count)
    (tier-state :initform nil :reader engine-tier-state)
    (max-array-length :initarg :max-array-length :initform (expt 2 26)
                      :accessor engine-max-array-length
@@ -101,15 +102,19 @@ own frame stack and a live debugger (slice 5b). Initargs :max-depth and :fuel as
 wasm-engine, :max-array-length (default 2^26 elements) bounds array.new. CALLS
 and BREAKPOINTS are atomic references to lists (atomic-protocol): other threads
 read them. :execution-tier selects :interpreter (default), :predecoded
-(reuse prepared blocks) or :compiled (also compile hot numeric blocks).
+(reuse prepared blocks), :compiled (also compile hot numeric blocks),
+or :compact (dispatch by packed position).
 :region-cache optionally shares generated loop functions in :compiled."))
 
 (defmethod initialize-instance :after ((engine lisp-engine) &key region-cache)
   (check-type region-cache (or null region-cache))
   (let ((tier (execution-tier engine)))
-    (unless (member tier '(:interpreter :predecoded :compiled))
-      (error 'type-error :datum tier :expected-type '(member :interpreter :predecoded :compiled)))
-    (unless (eq tier :interpreter)
+    (unless (member tier '(:interpreter :predecoded :compiled :compact))
+      (error 'type-error :datum tier :expected-type '(member :interpreter :predecoded :compiled :compact)))
+    (when (eq tier :compact)
+      (setf (slot-value engine 'compact-count)
+            (atomic-protocol:make-atomic-reference :value 0)))
+    (when (member tier '(:predecoded :compiled))
       (setf (slot-value engine 'tier-state)
             (make-tier-state :compile-p (eq tier :compiled)
                              :region-cache (and (eq tier :compiled) region-cache))))))
@@ -132,7 +137,8 @@ promotions deferred for estimated cost. Reuse does not count as compilation.
 PLAN-INDEX-ENTRIES includes cold observations and rejections. Hits and
 skips count direct positive and negative probes, preparations count full
 analyses (including failures), restores count reinstalled decoded plans.
-Other counters are cumulative. All stay zero in the interpreter."
+COMPACT-DISPATCHES counts direct compact instructions, published at outer
+call exit, including nonlocal exits. Other counters are cumulative. All stay zero in the interpreter."
   (let ((state (engine-tier-state engine)))
     (flet ((count-of (reader)
              (if state (atomic-protocol:atomic-reference-value (funcall reader state)) 0)))
@@ -152,7 +158,11 @@ Other counters are cumulative. All stay zero in the interpreter."
                         (tier-state-max-replacement-probes state)))
               (values 0 0 0 0 0 0 0 0 0 0))
         (multiple-value-bind (hits skips bypasses) (index-counts state)
-          (list :cached-plans plans
+          (list :compact-dispatches (if (engine-compact-count engine)
+                                        (atomic-protocol:atomic-reference-value
+                                         (engine-compact-count engine))
+                                        0)
+                :cached-plans plans
                 :cached-compilations units
                 :replacement-decisions decisions
                 :replacement-probes probes

@@ -1,10 +1,8 @@
 (in-package #:wasm-backend-lisp)
 
-;;; Numbers. Integers are signed Lisp integers, wrapped to their width. Floats are
-;;; wasm-float bit patterns; no host float is ever computed with: special values
-;;; are decided on the bits, finite ones as exact rationals rounded by the
-;;; protocol's WASM-FLOAT (nearest-even, overflow to infinity, a negative rational
-;;; that underflows to -0). So no host float trap can happen on any Lisp.
+;;; Numbers. Integers wrap to their width. Floats are wasm-float bit patterns.
+;;; Add and multiply use exact integer significands, other finite operations
+;;; use rationals. Both paths round to nearest even without host float traps.
 
 (declaim (inline sx ux bool))
 
@@ -114,18 +112,54 @@
 
 ;;; Float arithmetic
 
+(defun binary-parts (bits fraction bias)
+  "For a finite, unsigned encoding return M and E such that the value is M * 2^E."
+  (let ((exponent (ash bits (- fraction))))
+    (values (if (zerop exponent)
+                bits
+                (logior (ash 1 fraction) (ldb (byte fraction 0) bits)))
+            (- (max 1 exponent) bias fraction))))
+
+(defun pack-binary (kind negative magnitude exponent fraction bias)
+  "Round MAGNITUDE * 2^EXPONENT once, including gradual underflow."
+  (let* ((shift (max (- (integer-length magnitude) 1 fraction)
+                     (- 1 bias fraction exponent)))
+         (rounded (if (plusp shift)
+                      (round magnitude (ash 1 shift))
+                      (ash magnitude (- shift))))
+         ;; The hidden bit contributes one exponent unit. Adding rather than
+         ;; masking it also propagates a rounding carry into the next binade.
+         (field (+ exponent shift fraction bias -1))
+         (bits (min (inf-bits kind) (+ (ash field fraction) rounded))))
+    (make-wasm-float kind (if negative (logior bits (sign-mask kind)) bits))))
+
 (defun f-add (a b)
-  (let ((kind (wasm-float-kind a)))
-    (multiple-value-bind (ca na ra) (fdecode a)
-      (multiple-value-bind (cb nb rb) (fdecode b)
-        (cond ((or (eq ca :nan) (eq cb :nan)) (nan-result kind a b))
-              ((and (eq ca :inf) (eq cb :inf)) (if (eq na nb) a (canonical-nan kind)))
-              ((eq ca :inf) a)
-              ((eq cb :inf) b)
-              (t (let ((s (+ (if na (- ra) ra) (if nb (- rb) rb))))
-                   (if (zerop s)
-                       (fzero kind (and na nb))
-                       (wasm-float kind s)))))))))
+  (let* ((kind (wasm-float-kind a))
+         (x (wasm-float-bits a)) (y (wasm-float-bits b))
+         (sign (sign-mask kind)) (inf (inf-bits kind))
+         (u (logandc2 x sign)) (v (logandc2 y sign)))
+    (cond ((or (> u inf) (> v inf)) (nan-result kind a b))
+          ((and (= u v inf) (/= x y)) (canonical-nan kind))
+          ((= u inf) a)
+          ((= v inf) b)
+          ((and (zerop u) (zerop v)) (fzero kind (and (plusp x) (plusp y))))
+          ((zerop u) b)
+          ((zerop v) a)
+          (t
+           (let ((p (float-shape kind)) (bias (if (eq kind :f32) 127 1023)))
+             (multiple-value-bind (m e) (binary-parts u p bias)
+               (multiple-value-bind (n f) (binary-parts v p bias)
+                 ;; Even at a power of two the smaller operand is then
+                 ;; strictly below half the spacing toward its neighbour.
+                 (cond ((> (- e f) (+ p 2)) a)
+                       ((> (- f e) (+ p 2)) b)
+                       (t
+                        (let* ((low (min e f))
+                               (sum (+ (ash (if (= x u) m (- m)) (- e low))
+                                       (ash (if (= y v) n (- n)) (- f low)))))
+                          (if (zerop sum)
+                              (fzero kind nil)
+                              (pack-binary kind (minusp sum) (abs sum) low p bias))))))))))))
 
 (defun f-neg (a)
   (make-wasm-float (wasm-float-kind a) (logxor (wasm-float-bits a) (sign-mask (wasm-float-kind a)))))
@@ -145,15 +179,20 @@
       (f-add a (f-neg b))))
 
 (defun f-mul (a b)
-  (let ((kind (wasm-float-kind a)))
-    (multiple-value-bind (ca na ra) (fdecode a)
-      (multiple-value-bind (cb nb rb) (fdecode b)
-        (let ((negative (not (eq na nb))))
-          (cond ((or (eq ca :nan) (eq cb :nan)) (nan-result kind a b))
-                ((or (and (eq ca :inf) (eq cb :zero)) (and (eq ca :zero) (eq cb :inf)))
-                 (canonical-nan kind))
-                ((or (eq ca :inf) (eq cb :inf)) (finf kind negative))
-                (t (fresult kind negative (* ra rb)))))))))
+  (let* ((kind (wasm-float-kind a))
+         (x (wasm-float-bits a)) (y (wasm-float-bits b))
+         (sign (sign-mask kind)) (inf (inf-bits kind))
+         (negative (logtest (logxor x y) sign))
+         (u (logandc2 x sign)) (v (logandc2 y sign)))
+    (cond ((or (> u inf) (> v inf)) (nan-result kind a b))
+          ((or (and (= u inf) (zerop v)) (and (zerop u) (= v inf))) (canonical-nan kind))
+          ((or (= u inf) (= v inf)) (finf kind negative))
+          ((or (zerop u) (zerop v)) (fzero kind negative))
+          (t
+           (let ((p (float-shape kind)) (bias (if (eq kind :f32) 127 1023)))
+             (multiple-value-bind (m e) (binary-parts u p bias)
+               (multiple-value-bind (n f) (binary-parts v p bias)
+                 (pack-binary kind negative (* m n) (+ e f) p bias))))))))
 
 (defun f-div (a b)
   (let ((kind (wasm-float-kind a)))
@@ -205,18 +244,16 @@ remainder (no rounding boundary lies strictly between two scaled integers)."
         (t (let ((n (values (funcall function (if na (- ra) ra)))))
              (if (zerop n) (fzero kind na) (wasm-float kind n))))))))
 
-(defparameter *infinity-key* (expt 2 2000)
-  "Stands for infinity when comparing magnitudes (larger than any finite f64).")
-
 (defun f-keys (a b)
-  "Values: rationals ordered as A and B, and T; NIL when either is a NaN."
-  (flet ((key (f)
-           (multiple-value-bind (c negative r) (fdecode f)
-             (case c
-               (:nan (return-from f-keys nil))
-               (:inf (if negative (- *infinity-key*) *infinity-key*))
-               (t (if negative (- r) r))))))
-    (values (key a) (key b) t)))
+  "Signed magnitudes of same-format encodings are ordered like the numbers.
+Both zeros map to zero. Return NIL for unordered comparisons."
+  (let* ((kind (wasm-float-kind a))
+         (sign (sign-mask kind)) (inf (inf-bits kind)))
+    (flet ((key (f)
+             (let* ((bits (wasm-float-bits f)) (magnitude (logandc2 bits sign)))
+               (when (> magnitude inf) (return-from f-keys nil))
+               (if (= magnitude bits) magnitude (- magnitude)))))
+      (values (key a) (key b) t))))
 
 (defun f-compare (a b test)
   (multiple-value-bind (x y ordered) (f-keys a b)

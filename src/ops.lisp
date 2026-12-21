@@ -45,8 +45,9 @@
     (values (length params) (length results))))
 
 (defun enter-block (run frame kind code nparams nresults)
-  (push (make-label kind code (- (run-sp run) nparams) (if (eq kind :loop) nparams nresults))
-        (act-labels frame))
+  (setf (act-labels frame)
+        (open-label kind code (- (run-sp run) nparams)
+                    (if (eq kind :loop) nparams nresults) (act-labels frame)))
   :jump)
 
 (defop :block (run frame node)
@@ -172,18 +173,6 @@ popped index, checked against USE: its canonical-type a subtype of USE's
     (push-value run (if (zerop c) b a))
     nil))
 
-(defop :local.get (run frame node)
-  (push-value run (svref (act-locals frame) (idx-n (arg node))))
-  nil)
-
-(defop :local.set (run frame node)
-  (setf (svref (act-locals frame) (idx-n (arg node))) (pop-value run))
-  nil)
-
-(defop :local.tee (run frame node)
-  (setf (svref (act-locals frame) (idx-n (arg node))) (peek-value run))
-  nil)
-
 (defun frame-global (frame node)
   (aref (instance-globals (act-instance frame)) (idx-n (arg node))))
 
@@ -221,22 +210,6 @@ popped index, checked against USE: its canonical-type a subtype of USE's
   nil)
 
 ;;; Constants
-
-(defop :i32.const (run frame node)
-  (push-value run (arg node))
-  nil)
-
-(defop :i64.const (run frame node)
-  (push-value run (arg node))
-  nil)
-
-(defop :f32.const (run frame node)
-  (push-value run (make-wasm-float :f32 (arg node)))
-  nil)
-
-(defop :f64.const (run frame node)
-  (push-value run (make-wasm-float :f64 (arg node)))
-  nil)
 
 ;;; Memory
 

@@ -145,7 +145,9 @@ throw caught below a host function (:catch)."
     (atomic-protocol:atomic-push call calls)
     (unwind-protect
          (let ((*run* run)
-               (*current-call* call))
+               (*current-call* call)
+               (*free-labels* nil)
+               (*spare-act* nil))
            (with-frame-restarts (run)
              (call-in-run run cell args)))
       (setf (call-finished call) t)

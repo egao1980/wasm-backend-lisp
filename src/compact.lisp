@@ -1,26 +1,12 @@
 (in-package #:wasm-backend-lisp)
 
-;;; Build a fixed opcode table from the completed registrations. Only the
-;;; packer consults the hash table. Index 0 preserves unknown instructions
-;;; for validation. Keep fallback handlers prebound as well.
-
-(defparameter *compact-ops*
-  (let ((ops (append '(:local.get :local.set :local.tee :i32.const :i64.const
-                       :f32.const :f64.const)
-                     (loop for op being the hash-keys of *ops* collect op))))
-    (assert (< (length ops) #x1000))
-    (coerce (cons nil (sort ops #'string<)) 'simple-vector)))
-
-(defparameter *compact-ids*
-  (let ((ids (make-hash-table :test 'eq)))
-    (loop for i from 1 below (length *compact-ops*)
-          do (setf (gethash (svref *compact-ops* i) ids) i))
-    ids))
+;;; The protocol owns the immutable opcode numbering. Bind handlers and
+;;; direct-dispatch eligibility once per opcode, shared by all modules.
 
 (defparameter *compact-handlers*
   (map 'simple-vector (lambda (op)
                         (or (gethash op *memory-kernels*) (gethash op *ops*)))
-       *compact-ops*))
+       (compact-opcodes)))
 
 (defun direct-op-p (op)
   ;; The scalar families have no node-dependent operations apart from
@@ -35,45 +21,47 @@
              (member (subseq name 0 4) '("I32." "I64." "F32." "F64.") :test #'string=)))))
 
 (defparameter *compact-direct*
-  (map 'simple-bit-vector (lambda (op) (if (direct-op-p op) 1 0)) *compact-ops*))
+  ;; A NIL entry selects the node-based fallback. One indexed read gives
+  ;; both the opcode and its dispatch mode without changing shared tags.
+  (map 'simple-vector (lambda (op) (when (direct-op-p op) op)) (compact-opcodes)))
 
 (defun compact-control (run act op extra)
   (let* ((kind (case op
                  (:if (if (zerop (pop-value run)) :else :if))
                  (:try_table :block)
                  (otherwise op)))
-         (code (if (eq kind :else) (packed-extra-else extra) (packed-extra-body extra))))
-    (if (packed-extra-nparams extra)
-        (enter-block run act kind code (packed-extra-nparams extra) (packed-extra-nresults extra))
+         (code (if (eq kind :else) (compact-extra-else extra) (compact-extra-body extra))))
+    (if (compact-extra-nparams extra)
+        (enter-block run act kind code (compact-extra-nparams extra) (compact-extra-nresults extra))
         (multiple-value-bind (params results)
-            (type-signature (act-instance act) (packed-extra-type extra))
+            (type-signature (act-instance act) (compact-extra-type extra))
           (enter-block run act kind code (length params) (length results))))
     (when (eq op :try_table)
-      (setf (label-catches (first (act-labels act))) (packed-extra-argument extra)))
+      (setf (label-catches (first (act-labels act))) (compact-extra-argument extra)))
     :jump))
 
 (defun run-packed-arm (run act label arm)
   "Stay in this arm until a jump, end or poll. Publish the exact position,
 stack boundary and remaining fuel before each potentially trapping operation."
   (declare (type run run) (type activation act) (type label label)
-           (type packed-arm arm))
-  (let* ((tags (packed-arm-tags arm))
-         (operands (packed-arm-operands arm))
+           (type compact-arm arm))
+  (let* ((tags (the (simple-array (unsigned-byte 16) (*)) (compact-arm-tags arm)))
+         (operands (the simple-vector (compact-arm-operands arm)))
          (end (length tags))
-         (ops (the simple-vector *compact-ops*))
+         (ops (the simple-vector *compact-direct*))
          (handlers (the simple-vector *compact-handlers*)))
     (loop for pos of-type fixnum from (label-pos label) below end
           for left of-type fixnum = (run-countdown run)
           for tag = (aref tags pos)
           for id = (logand tag #xfff)
           for value = (svref operands pos)
-          for arg = (if (logtest tag +extra+) (packed-extra-argument value) value)
+          for arg = (if (logtest tag +extra+) (compact-extra-argument value) value)
           for op = (svref ops id)
           while (plusp left)
           do (setf (run-countdown run) (1- left)
                    (run-isp run) (run-sp run))
              (cond
-               ((not (logtest tag +direct+))
+               ((null op)
                 (let ((node (unpack-position arm pos)))
                   (when (eq :jump (funcall (or (svref handlers id)
                                                (op-handler (instruction-op node)))

@@ -156,6 +156,9 @@
          (app (instantiate engine module))
          (saved (instance-export app "inc"))
          (stop nil))
+    (mapc (lambda (source target)
+            (ok (eq (func-code source) (func-code target))))
+          (module-funcs decoded) (module-funcs module))
     (dolist (m (list decoded module))
       (let ((code (func-code (first (module-funcs m)))))
         (ok (not (listp code)))
@@ -180,6 +183,9 @@
     (ok (equal '("inc" :local.get (:body 0)) stop))
     (ok (equal '(17) (invoke app saved '(7))))
     (ok (equal '(17) (invoke app "call" '(7))))
+    ;; Redefinition publishes a new function only in the edited instance.
+    (ok (equal '(4) (invoke (instantiate engine module) "inc" '(3))))
+    (ok (equalp (write-wasm (read-wasm bytes)) (write-wasm decoded)))
     (ok (plusp (getf (wasm-backend-lisp:execution-statistics engine) :compact-dispatches)))))
 
 (deftest invalid-compact-binary

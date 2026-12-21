@@ -98,7 +98,7 @@ run; the step restarts set the run's step mode."
                     (let ((target (breakpoint-instruction bp)))
                       (if target
                           (if (and (typep target 'packed-view)
-                                   (packed-arm-p (label-rest label)))
+                                   (typep (label-rest label) 'compact-arm))
                               (and (eq (view-arm target) (label-rest label))
                                    (= (view-position target) (label-pos label))
                                    (setf (label-view label) target))

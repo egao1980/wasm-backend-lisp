@@ -102,7 +102,7 @@ CALL: the lisp-call of this run."
         (setf (label-rest label) (cdr rest))
         (progn
           (setf (label-view label) nil)
-          (when (= next (length (packed-arm-tags rest)))
+          (when (= next (length (compact-arm-tags rest)))
             (setf (label-rest label) nil))))))
 
 ;;; Traps
@@ -118,7 +118,7 @@ CALL: the lisp-call of this run."
   "Materialize only at an observation point. Preserve the original node
 identity on ordinary inputs and reuse a compact view throughout a stop."
   (let* ((labels (act-labels act)) (label (first labels)) (rest (label-rest label)))
-    (if (packed-arm-p rest)
+    (if (typep rest 'compact-arm)
         (or (label-view label)
             (setf (label-view label)
                   (if (typep (act-func act) 'packed-func)

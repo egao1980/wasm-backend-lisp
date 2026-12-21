@@ -227,20 +227,26 @@ popped index, checked against USE: its canonical-type a subtype of USE's
     ea))
 
 (defun load-handler (width kind signed)
-  (lambda (run frame node)
-    (let* ((memarg (arg node))
-           (memory (frame-memory frame (memarg-memory memarg)))
-           (data (lisp-memory-data memory))
-           (ea (effective-address data memarg (pop-value run) width
-                                  (lisp-memory-address-bits memory)))
-           (u 0))
-      (declare (type octets data))
-      (dotimes (k width)
-        (setf u (logior u (ash (aref data (+ ea k)) (* 8 k)))))
-      (push-value run (if (member kind '(:f32 :f64))
-                          (make-wasm-float kind u)
-                          (if signed (sx u (* 8 width)) u)))
-      nil)))
+  ;; Specialize the common little-endian widths once at registration.
+  (macrolet ((handler (bytes)
+               `(lambda (run frame node)
+                  (let* ((memarg (arg node))
+                         (memory (frame-memory frame (memarg-memory memarg)))
+                         (data (lisp-memory-data memory))
+                         (ea (effective-address data memarg (pop-value run) ,bytes
+                                                (lisp-memory-address-bits memory))))
+                    (declare (type octets data) (type fixnum ea))
+                    (let ((u (logior ,@(loop for i below bytes
+                                             collect `(ash (aref data (+ ea ,i)) ,(* 8 i))))))
+                      (push-value run (if (member kind '(:f32 :f64))
+                                          (make-wasm-float kind u)
+                                          (if signed (sx u ,(* 8 bytes)) u))))
+                    nil))))
+    (ecase width
+      (1 (handler 1))
+      (2 (handler 2))
+      (4 (handler 4))
+      (8 (handler 8)))))
 
 (defun store-handler (width)
   (lambda (run frame node)

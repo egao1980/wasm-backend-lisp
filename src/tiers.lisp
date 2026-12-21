@@ -121,13 +121,13 @@ instructions have no entry, so even partial execution resumes precisely."
     (when (< n 31)
       (atomic-protocol:atomic-reference-compare-and-set score n (1+ n)))))
 
-(defun insertion-slot (cache)
+(defun insertion-slot (cache age-every)
   "Under the tier lock. Five aging passes erase any inactive score.
 Use the lowest slot to break ties, independently of EQ hashes."
   (let ((slots (residency-slots cache)))
     (or (position nil slots)
         (progn
-          (when (= (incf (residency-pressure cache)) 16)
+          (when (= (incf (residency-pressure cache)) age-every)
             (setf (residency-pressure cache) 0)
             (loop for entry across slots do
               (atomic-protocol:atomic-reference-update
@@ -160,7 +160,8 @@ Use the lowest slot to break ties, independently of EQ hashes."
 (defun install-plan (state plan)
   (let* ((cache (tier-state-plan-cache state))
          (slots (residency-slots cache))
-         (i (insertion-slot cache))
+         ;; Many short-lived blocks can be admitted by a single request.
+         (i (insertion-slot cache 64))
          (old (svref slots i)))
     (when old (remove-plan state old t))
     (setf (svref slots i) plan
@@ -169,7 +170,9 @@ Use the lowest slot to break ties, independently of EQ hashes."
 (defun install-translation (state region runner)
   (let* ((cache (tier-state-unit-cache state))
          (slots (residency-slots cache))
-         (i (insertion-slot cache))
+         ;; A compiled newcomer already demonstrated sustained execution.
+         ;; Let it compete with saturated slots from an earlier phase.
+         (i (insertion-slot cache 4))
          (old (svref slots i))
          (entry (make-translation :region region :runner runner)))
     (when old
@@ -179,7 +182,7 @@ Use the lowest slot to break ties, independently of EQ hashes."
     (atomic-protocol:atomic-reference-swap (region-promotion region) entry)))
 
 (defun remember-miss (state code verdict)
-  ;; A first sighting (:SEEN), permanent rejection (NIL) or runnerless
+  ;; A first sighting (:SEEN), countdown, rejection (NIL) or runnerless
   ;; dependency guard. History never links back to a resident or an instance.
   (let ((history (tier-state-history state))
         (i (tier-state-cursor state)))
@@ -191,14 +194,26 @@ Use the lowest slot to break ties, independently of EQ hashes."
   (concurrency-protocol:with-lock ((tier-state-lock state))
     (let* ((plan (gethash code (tier-state-plans state)))
            (history (tier-state-history state))
-           (i (unless plan (position code history :key #'car :test #'eq))))
+           (i (unless plan
+                (loop for j below (length history)
+                      for item = (svref history j)
+                      when (and item (eq code (car item))) return j))))
       (cond (plan plan)
+            ((and i (integerp (cdr (svref history i))))
+             (incf (tier-state-plan-bypasses state))
+             (when (zerop (decf (cdr (svref history i))))
+               (setf (cdr (svref history i)) :seen))
+             (and loop-p :retry))
             ((and i (cdr (svref history i)))
              (values nil (svref history i) i))
             (t
              (incf (tier-state-plan-bypasses state))
              (unless i
-               (remember-miss state code :seen)
+               ;; When full, require ten sightings before displacing a plan.
+               ;; Count backedges so a single invocation can still heat up.
+               (remember-miss state code
+                              (if (= (hash-table-count (tier-state-plans state)) +plan-limit+)
+                                  8 :seen))
                (and loop-p :retry)))))))
 
 (defun finish-admission (state entry index plan verdict)
@@ -271,13 +286,13 @@ from the real stack and push surviving outputs using normal stack growth."
 
 (defun reserve-promotion (state plan region fast-p)
   ;; Eight visits at first. Once the engine has used its initial burst,
-  ;; require another 56 visits per region, even for re-promotions.
+  ;; require another 376 visits per region to amortize compilation.
   (concurrency-protocol:with-lock ((tier-state-lock state))
     (when (owned-p state plan)
       (if (or (= (tier-state-compiling state) +compilation-limit+)
               (and fast-p (zerop (tier-state-fast-promotions state))))
           (progn
-            (atomic-protocol:atomic-reference-swap (region-promotion region) -56)
+            (atomic-protocol:atomic-reference-swap (region-promotion region) -376)
             nil)
           (progn
             (when fast-p (decf (tier-state-fast-promotions state)))

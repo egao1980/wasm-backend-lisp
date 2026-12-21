@@ -189,8 +189,10 @@ instructions have no entry, so even partial execution resumes precisely."
       (atomic-protocol:atomic-reference-compare-and-set score n (1+ n)))))
 
 (defun sample-victim (cache probes)
-  ;; Full cache. Rotate ties and decay only the sampled scores. A concurrent
-  ;; hit may win against decay, but never induces a retry under the lock.
+  ;; Spread the sample across nonadjacent slots. The stride and the two
+  ;; sample sizes are odd, so every slot gets a turn as the first one
+  ;; in these power-of-two caches. Age just that slot to avoid erasing
+  ;; evidence of reuse faster when sampling more candidates.
   (let ((slots (residency-slots cache))
         (i (residency-cursor cache))
         (least 32)
@@ -200,8 +202,9 @@ instructions have no entry, so even partial execution resumes precisely."
              (score (resident-score entry))
              (n (atomic-protocol:atomic-reference-value score)))
         (when (< n least) (setf least n victim entry))
-        (atomic-protocol:atomic-reference-compare-and-set score n (ash n -1))
-        (setf i (mod (1+ i) (length slots)))))
+        (when (zerop j)
+          (atomic-protocol:atomic-reference-compare-and-set score n (ash n -1)))
+        (setf i (mod (+ i 13) (length slots)))))
     (setf (residency-cursor cache) i)
     victim))
 
@@ -242,13 +245,11 @@ instructions have no entry, so even partial execution resumes precisely."
       (release-resident (tier-state-unit-cache state) entry)
       (when capacity-p (incf (tier-state-compilation-evictions state))))))
 
-(defun publish-decision (entry decision)
+(defun publish-decision (entry decision &optional (delay 9))
   ;; Every change holds the tier lock then one stripe. Readers can
   ;; therefore use either lock, including ownership checks by compilers.
   (concurrency-protocol:with-lock ((plan-stripe-lock (plan-entry-stripe entry)))
-    ;; Demand the same evidence as a new arrival under pressure.
-    ;; Immediate reactivation would cycle a scan through all hot slots.
-    (when (eq decision :retired) (setf (plan-entry-wait entry) 9))
+    (when (eq decision :retired) (setf (plan-entry-wait entry) delay))
     (setf (plan-entry-decision entry) decision)))
 
 (defun remove-plan (state plan capacity-p &optional (decision :retired))
@@ -260,15 +261,22 @@ instructions have no entry, so even partial execution resumes precisely."
         (loop for region across page when region do
           (forget-region state region capacity-p)))))
   (when capacity-p (incf (tier-state-plan-evictions state)))
-  (publish-decision (plan-owner plan) decision))
+  ;; A recurring scan can repeatedly displace hot plans. Require more
+  ;; visits to return after sustained turnover. The bounded countdown
+  ;; still lets a loop warm up at its backedge within a single call.
+  (let ((n (tier-state-plan-evictions state)))
+    (publish-decision (plan-owner plan) decision
+                      (cond ((>= n (* 32 +plan-limit+)) 1023)
+                            ((>= n (* 2 +plan-limit+)) 127)
+                            (t 9)))))
 
 (defun install-plan (state plan)
-  (let ((old (install-resident state (tier-state-plan-cache state) plan 3)))
+  (let ((old (install-resident state (tier-state-plan-cache state) plan 5)))
     (when old (remove-plan state old t))
     (publish-decision (plan-owner plan) plan)))
 
 (defun install-translation (state region runner)
-  ;; Age units faster than plans to let a later hot phase displace old code.
+  ;; Sample more candidates in the smaller cache of generated units.
   (let* ((entry (make-translation :region region :runner runner))
          (old (install-resident state (tier-state-unit-cache state) entry 7)))
     (when old
@@ -317,26 +325,30 @@ instructions have no entry, so even partial execution resumes precisely."
                       (setf (gethash code table) entry (svref slots i) entry)))
                   (return)))))))
 
-(defun probe-plan (stripe context code)
+(defun probe-plan (*probe-stripe* *probe-context* *probe-code*)
+  ;; Bind lookup inputs for the synchronous lock callback. Its body
+  ;; now has no captured variables, avoiding a heap closure per label.
+  ;; Nested calls and unwinds automatically restore the outer bindings.
+  (declare (special *probe-stripe* *probe-context* *probe-code*))
   ;; Only cold observations, reactivation and guarded negatives need
   ;; more work. An existing loop may retry at its next backedge.
-  (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
-    (let* ((entry (find-plan-entry stripe context code))
+  (concurrency-protocol:with-lock ((plan-stripe-lock *probe-stripe*))
+    (let* ((entry (find-plan-entry *probe-stripe* *probe-context* *probe-code*))
            (decision (and entry (plan-entry-decision entry))))
       (cond ((plan-p decision)
-             (incf (plan-stripe-hits stripe))
+             (incf (plan-stripe-hits *probe-stripe*))
              decision)
             ((null entry)
-             (incf (plan-stripe-bypasses stripe))
+             (incf (plan-stripe-bypasses *probe-stripe*))
              :missing)
             ((null decision)
-             (incf (plan-stripe-skips stripe))
-             (incf (plan-stripe-bypasses stripe))
+             (incf (plan-stripe-skips *probe-stripe*))
+             (incf (plan-stripe-bypasses *probe-stripe*))
              nil)
             ((or (plusp (plan-entry-wait entry)) (admission-ticket-p decision))
              (when (plusp (plan-entry-wait entry)) (decf (plan-entry-wait entry)))
-             (incf (plan-stripe-bypasses stripe))
-             (and (eq context :loop) :retry))
+             (incf (plan-stripe-bypasses *probe-stripe*))
+             (and (eq *probe-context* :loop) :retry))
             (t (values entry decision))))))
 
 (defun bypass-entry (entry &optional guard)

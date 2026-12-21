@@ -22,7 +22,7 @@
 REST the tail at POS, HEIGHT the operand height a branch keeps, ARITY the values
 a branch carries. CATCHES: a try_table's catch clauses (a try_table is a :block
 with them), else NIL. PLAN: :UNKNOWN until the first lookup, then NIL or
-a position-indexed plan for CODE. Reset on reuse, kept on a loop backedge."
+a position-indexed plan for CODE. Reset on a change of code, kept on a loop backedge."
   kind code rest (pos 0 :type fixnum) (height 0 :type fixnum) (arity 0 :type fixnum)
   (catches nil)
   (plan :unknown))
@@ -142,6 +142,10 @@ exhausted, interrupted); the frame restarts come from the outermost call."
   "Link a fresh or fully reset label onto OUTER."
   (if *free-labels*
       (let* ((link *free-labels*) (label (car link)))
+        ;; The free list is local to a single engine call. Sibling blocks
+        ;; may reuse a plan only for the very same instruction list.
+        (unless (eq code (label-code label))
+          (setf (label-plan label) :unknown))
         (setf *free-labels* (cdr link)
               (cdr link) outer
               (label-kind label) kind
@@ -150,8 +154,7 @@ exhausted, interrupted); the frame restarts come from the outermost call."
               (label-pos label) 0
               (label-height label) height
               (label-arity label) arity
-              (label-catches label) nil
-              (label-plan label) :unknown)
+              (label-catches label) nil)
         link)
       (cons (make-label kind code height arity) outer)))
 
@@ -313,7 +316,8 @@ loop, checking fuel and the next poll before each instruction or span."
                       (run-isp run) (run-sp run)))
               ;; ATTEND issues one instruction at a time for stops. A block
               ;; must fit the entire allowance, including the next poll.
-              (unless (and state (> n 1) (run-span state run act label n))
+              (unless (and state (>= n 3) (cddr rest)
+                           (label-plan label) (run-span state run act label n))
                 (setf (run-countdown run) (1- n))
                 (unless (dispatch-jump-p run act node)
                   (advance label)))))))))

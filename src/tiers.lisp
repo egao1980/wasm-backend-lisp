@@ -1,10 +1,10 @@
 (in-package #:wasm-backend-lisp)
 
 ;;; A plan indexes disjoint straight-line spans in an original instruction
-;;; list. The label memo survives BR back to a loop but not label recycling.
-;;; Cell replacement gives new calls a new list. Neither active labels nor
-;;; plans consult the cell again. Calls, memory and imports always dispatch
-;;; at their actual PC, as do floats, trapping operations and control flow.
+;;; list. Reuse it only while the label has the identical instruction list.
+;;; Redefinition gives new calls a new list. Calls, memory, imports, trapping
+;;; operations and control flow always dispatch at their actual PC.
+;;; Compiled float operations use the same bit-exact functions as the interpreter.
 
 (defconstant +plan-length+ 256)
 (defconstant +plan-limit+ 128)
@@ -44,7 +44,19 @@ resolved operand. A binary handler accepts the original node."
                        (declare (ignore act))
                        (push-value run value))
                   arg)))
-      ((:i32.add :i32.sub :i32.mul :i32.and :i32.or :i32.xor :i32.shl)
+      ((:f32.const :f64.const)
+       (let ((single (eq op :f32.const)))
+         (when (typep arg (if single '(unsigned-byte 32) '(unsigned-byte 64)))
+           (decoded op (if single
+                           (lambda (run act bits)
+                             (declare (ignore act))
+                             (push-value run (make-wasm-float :f32 bits)))
+                           (lambda (run act bits)
+                             (declare (ignore act))
+                             (push-value run (make-wasm-float :f64 bits))))
+                    arg))))
+      ((:f32.add :f32.sub :f32.mul :f64.add :f64.sub :f64.mul
+        :i32.add :i32.sub :i32.mul :i32.and :i32.or :i32.xor :i32.shl)
        (decoded op (op-handler op) node)))))
 
 (defun prepare-plan (code)
@@ -56,7 +68,10 @@ instructions have no entry, so even partial execution resumes precisely."
          (ops nil)
          (max-local -1))
     (flet ((finish (end tail)
-             (when (> (- end start) 1)
+             ;; Avoid dispatch overhead on very short fragments between slow
+             ;; instructions. A whole three-op body can still be worthwhile.
+             (when (or (>= (- end start) 4)
+                       (and (zerop start) (null tail) (= end 3)))
                (setf (svref plan start)
                      (make-span :ops (coerce (nreverse ops) 'simple-vector)
                                 :tail tail :max-local max-local)))
@@ -73,19 +88,23 @@ instructions have no entry, so even partial execution resumes precisely."
                   (progn
                     (finish pos tail)
                     (setf start (1+ pos))))))
-    plan))
+    (and (some #'identity plan) plan)))
 
 (defun plan-for (state code)
   "Retain up to +PLAN-LIMIT+ lists for the engine lifetime. Once full,
 existing plans stay usable and misses fall through to the interpreter."
   (concurrency-protocol:with-lock ((tier-state-lock state))
     (let ((plans (tier-state-plans state)))
-      (or (gethash code plans)
-          (when (< (hash-table-count plans) +plan-limit+)
-            (setf (gethash code plans) (prepare-plan code)))))))
+      (multiple-value-bind (plan found) (gethash code plans)
+        (cond (found plan)
+              ((< (hash-table-count plans) +plan-limit+)
+               (setf (gethash code plans) (prepare-plan code))))))))
 
 (defun binary-form (op a b)
   (ecase op
+    ((:f32.add :f64.add) `(f-add ,a ,b))
+    ((:f32.sub :f64.sub) `(f-sub ,a ,b))
+    ((:f32.mul :f64.mul) `(f-mul ,a ,b))
     (:i32.add `(sx (+ ,a ,b) 32))
     (:i32.sub `(sx (- ,a ,b) 32))
     (:i32.mul `(sx (* ,a ,b) 32))
@@ -116,6 +135,9 @@ from the real stack and push surviving outputs using normal stack growth."
                    (bind-value `(setf (svref locals ,arg) ,value))
                    (when (eq op :local.tee) (push value stack))))
                 (:i32.const (push arg stack))
+                ((:f32.const :f64.const)
+                 (let ((kind (if (eq op :f32.const) :f32 :f64)))
+                   (push (bind-value `(make-wasm-float ,kind ,arg)) stack)))
                 (otherwise
                  (let* ((b (take)) (a (take)))
                    (push (bind-value (binary-form op a b)) stack))))))

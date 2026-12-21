@@ -315,15 +315,10 @@ loop, checking fuel and the next poll before each instruction or span."
               ;; ATTEND issues one instruction at a time for stops. A block
               ;; must fit the entire allowance, including the next poll.
               (unless (and state (label-plan label) (> n 1)
-                           (or (cddr rest)
+                           (or (zerop (label-pos label))
+                               (cddr rest)
                                ;; Include terminal branches during compiled warmup.
-                               (and compile-p (eq (label-kind label) :loop))
-                               (and (zerop (label-pos label))
-                                    (or (eq (label-kind label) :loop)
-                                        (and compile-p
-                                             (eq (label-kind label) :body)
-                                             (cdr rest)
-                                             (eq (instruction-op (second rest)) :call)))))
+                               (and compile-p (eq (label-kind label) :loop)))
                            (run-plan state run act label n))
                 (setf (run-countdown run) (1- n))
                 (unless (dispatch-jump-p run act node)

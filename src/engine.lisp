@@ -28,22 +28,30 @@ and may be kept in an idle saved image."))
         (region-cache-size cache))
       0))
 
+(defstruct plan-stripe
+  (lock (concurrency-protocol:make-lock))
+  (tables (make-hash-table :test #'eql))
+  (hits 0) (skips 0) (bypasses 0))
+
 (defstruct tier-state
   "Optional, private to one engine. The lock protects membership and promotion
 reservations. Counters and published code use atomic references, including when
 several threads run the same body. None of this state is part of a snapshot."
   compile-p region-cache
-  (plans (make-hash-table :test #'eq))
+  (plan-count 0)
   (lock (concurrency-protocol:make-lock))
   (plan-cache (make-residency +plan-limit+))
   (unit-cache (make-residency +compilation-limit+))
-  (history (make-array 256 :initial-element nil))
+  (stripes (coerce (loop repeat 16 collect (make-plan-stripe)) 'simple-vector))
+  (index (make-array 1024 :initial-element nil))
+  (index-count 0)
+  (preparations 0)
+  (restores 0)
   (cursor 0)
   (fast-promotions +compilation-limit+)
   (compiling 0)
   (plan-evictions 0)
   (compilation-evictions 0)
-  (plan-bypasses 0)
   (cache-hits (atomic-protocol:make-atomic-reference :value 0))
   (cache-misses (atomic-protocol:make-atomic-reference :value 0))
   (cache-evictions (atomic-protocol:make-atomic-reference :value 0))
@@ -59,6 +67,16 @@ several threads run the same body. None of this state is part of a snapshot."
   (region-backedges (atomic-protocol:make-atomic-reference :value 0))
   (nested-region-runs (atomic-protocol:make-atomic-reference :value 0))
   (loop-iterations (atomic-protocol:make-atomic-reference :value 0)))
+
+(defun index-counts (state)
+  (let ((hits 0) (skips 0) (bypasses 0))
+    (when state
+      (loop for stripe across (tier-state-stripes state) do
+        (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
+          (incf hits (plan-stripe-hits stripe))
+          (incf skips (plan-stripe-skips stripe))
+          (incf bypasses (plan-stripe-bypasses stripe)))))
+    (values hits skips bypasses)))
 
 (defclass lisp-engine (wasm-engine)
   ((calls :initform (atomic-protocol:make-atomic-reference :value '()) :reader engine-call-list)
@@ -102,40 +120,51 @@ measure current occupancy. Evictions count capacity removals, bypasses count
 declined plan lookups. REGION-CACHE-ENTRIES is shared occupancy. Each engine
 counts its own installed hits, missed lookups, capacity replacements and
 promotions deferred for estimated cost. Reuse does not count as compilation.
+PLAN-INDEX-ENTRIES includes cold observations and rejections. Hits and
+skips count direct positive and negative probes, preparations count full
+analyses (including failures), restores count reinstalled decoded plans.
 Other counters are cumulative. All stay zero in the interpreter."
   (let ((state (engine-tier-state engine)))
     (flet ((count-of (reader)
              (if state (atomic-protocol:atomic-reference-value (funcall reader state)) 0)))
-      (multiple-value-bind (plans units plan-evictions unit-evictions bypasses)
+      (multiple-value-bind (plans units plan-evictions unit-evictions entries preparations restores)
           (if state
               (concurrency-protocol:with-lock ((tier-state-lock state))
-                (values (hash-table-count (tier-state-plans state))
+                (values (tier-state-plan-count state)
                         (count-if #'identity (residency-slots (tier-state-unit-cache state)))
                         (tier-state-plan-evictions state)
                         (tier-state-compilation-evictions state)
-                        (tier-state-plan-bypasses state)))
-              (values 0 0 0 0 0))
-        (list :cached-plans plans
-              :cached-compilations units
-              :plan-evictions plan-evictions
-              :compilation-evictions unit-evictions
-              :plan-bypasses bypasses
-              :region-cache-entries (region-cache-occupancy (and state (tier-state-region-cache state)))
-              :region-cache-hits (count-of #'tier-state-cache-hits)
-              :region-cache-misses (count-of #'tier-state-cache-misses)
-              :region-cache-evictions (count-of #'tier-state-cache-evictions)
-              :compilation-deferrals (count-of #'tier-state-compilation-deferrals)
-              :predecoded-runs (count-of #'tier-state-prepared)
-              :compiled-runs (count-of #'tier-state-generated)
-              :compilations (count-of #'tier-state-compilations)
-              :loop-compilations (count-of #'tier-state-loop-compilations)
-              :loop-runs (count-of #'tier-state-loop-runs)
-              :inlined-calls (count-of #'tier-state-inlined-calls)
-              :region-compilations (count-of #'tier-state-region-compilations)
-              :region-runs (count-of #'tier-state-region-runs)
-              :region-backedges (count-of #'tier-state-region-backedges)
-              :nested-region-runs (count-of #'tier-state-nested-region-runs)
-              :loop-iterations (count-of #'tier-state-loop-iterations))))))
+                        (tier-state-index-count state)
+                        (tier-state-preparations state)
+                        (tier-state-restores state)))
+              (values 0 0 0 0 0 0 0))
+        (multiple-value-bind (hits skips bypasses) (index-counts state)
+          (list :cached-plans plans
+                :cached-compilations units
+                :plan-evictions plan-evictions
+                :compilation-evictions unit-evictions
+                :plan-bypasses bypasses
+                :plan-index-entries entries
+                :plan-index-hits hits
+                :plan-index-skips skips
+                :plan-preparations preparations
+                :plan-restores restores
+                :region-cache-entries (region-cache-occupancy (and state (tier-state-region-cache state)))
+                :region-cache-hits (count-of #'tier-state-cache-hits)
+                :region-cache-misses (count-of #'tier-state-cache-misses)
+                :region-cache-evictions (count-of #'tier-state-cache-evictions)
+                :compilation-deferrals (count-of #'tier-state-compilation-deferrals)
+                :predecoded-runs (count-of #'tier-state-prepared)
+                :compiled-runs (count-of #'tier-state-generated)
+                :compilations (count-of #'tier-state-compilations)
+                :loop-compilations (count-of #'tier-state-loop-compilations)
+                :loop-runs (count-of #'tier-state-loop-runs)
+                :inlined-calls (count-of #'tier-state-inlined-calls)
+                :region-compilations (count-of #'tier-state-region-compilations)
+                :region-runs (count-of #'tier-state-region-runs)
+                :region-backedges (count-of #'tier-state-region-backedges)
+                :nested-region-runs (count-of #'tier-state-nested-region-runs)
+                :loop-iterations (count-of #'tier-state-loop-iterations)))))))
 
 (defmethod engine-capabilities ((engine lisp-engine))
   "Fuel, the debugger (#2) and snapshots (#3)."

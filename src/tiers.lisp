@@ -50,8 +50,21 @@
 (defstruct (translation (:include resident))
   region runner)
 
+;; Immutable decode results. Neither structures nor their contents
+;; point to a live region, a lowered unit or its inline dependencies.
+(defstruct span-spec ops tail max-local)
+(defstruct plan-template spans size profile-p)
+
+(defstruct plan-entry
+  stripe context code template
+  ;; Only the stripe lock protects the admission countdown. Decisions
+  ;; are a live plan, NIL (rejected), a dependency list or a keyword.
+  (wait 0) (decision :seen))
+
+(defstruct admission-ticket)
+
 (defstruct (plan (:include resident))
-  code spans candidate)
+  owner spans candidate)
 
 (defun decode-op (node)
   "Only nontrapping operations. Each handler takes RUN, ACT and its
@@ -107,7 +120,7 @@ resolved operand. A binary handler accepts the original node."
       (visit code 1)
       size)))
 
-(defun prepare-plan (code compile-p)
+(defun prepare-plan (code context compile-p)
   "Inspect only the bounded prefix. Interior positions and unsupported
 instructions have no entry, so even partial execution resumes precisely."
   (let* ((size (loop for tail on code repeat +plan-length+ count t))
@@ -121,8 +134,8 @@ instructions have no entry, so even partial execution resumes precisely."
              (when (or (>= (- end start) 4)
                        (and (zerop start) (null tail) (= end 3)))
                (setf (svref plan start)
-                     (make-span :ops (coerce (nreverse ops) 'simple-vector)
-                                :tail tail :max-local max-local)))
+                     (make-span-spec :ops (coerce (nreverse ops) 'simple-vector)
+                                     :tail tail :max-local max-local)))
              (setf ops nil max-local -1 start end)))
       (loop for tail on code for pos below size
             for op = (decode-op (car tail)) do
@@ -136,18 +149,39 @@ instructions have no entry, so even partial execution resumes precisely."
                   (progn
                     (finish pos tail)
                     (setf start (1+ pos))))))
-    (let ((spans (and (some #'identity plan) plan))
-          (candidate
-            (when (and compile-p (<= 1 size +region-length+))
-              (let ((loop-p (member (instruction-op (nth (1- size) code)) '(:br :br_if))))
-                (when (or loop-p (and (<= size +loop-length+) (find :call code :key #'instruction-op)))
-                  (make-candidate :code code :size (count-candidate-nodes code) :loop-p (not (null loop-p))
-                                  :profile (when (and loop-p
-                                                      (or (> size +loop-length+)
-                                                          (some #'region-instruction-p code)))
-                                             (make-edge-profile))))))))
-      (when (or spans candidate)
-        (make-plan :code code :spans spans :candidate candidate)))))
+    (let* ((spans (and (some #'identity plan) plan))
+           (loop-p (eq context :loop))
+           (candidate-p
+             (and compile-p (<= 1 size +region-length+)
+                  (if loop-p
+                      (member (instruction-op (nth (1- size) code)) '(:br :br_if))
+                      (and (integerp context) (<= size +loop-length+)
+                           (find :call code :key #'instruction-op))))))
+      (when (or spans candidate-p)
+        (make-plan-template
+         :spans spans
+         :size (and candidate-p (count-candidate-nodes code))
+         :profile-p (and candidate-p loop-p
+                         (or (> size +loop-length+)
+                             (some #'region-instruction-p code))))))))
+
+(defun activate-plan (entry template)
+  ;; The position vector and all promotion/profile state are private
+  ;; to this residency. An evicted plan can still be in a live frame.
+  (flet ((activate-span (spec)
+           (when spec
+             (make-span :ops (span-spec-ops spec) :tail (span-spec-tail spec)
+                        :max-local (span-spec-max-local spec)))))
+    (let ((spans (plan-template-spans template))
+          (size (plan-template-size template)))
+      (make-plan :owner entry
+                 :spans (when spans (map 'simple-vector #'activate-span spans))
+                 :candidate (when size
+                              (make-candidate
+                               :code (plan-entry-code entry)
+                               :size size :loop-p (eq :loop (plan-entry-context entry))
+                               :profile (when (plan-template-profile-p template)
+                                          (make-edge-profile))))))))
 
 (defun note-reuse (entry)
   ;; Approximate under contention. A late hit only touches the old version.
@@ -183,14 +217,24 @@ Use the lowest slot to break ties, independently of EQ hashes."
         (setf (svref slots (position entry slots)) nil))
       (when capacity-p (incf (tier-state-compilation-evictions state))))))
 
-(defun remove-plan (state plan capacity-p)
-  (remhash (plan-code plan) (tier-state-plans state))
+(defun publish-decision (entry decision)
+  ;; Every change holds the tier lock then one stripe. Readers can
+  ;; therefore use either lock, including ownership checks by compilers.
+  (concurrency-protocol:with-lock ((plan-stripe-lock (plan-entry-stripe entry)))
+    ;; Demand the same evidence as a new arrival under pressure.
+    ;; Immediate reactivation would cycle a scan through all hot slots.
+    (when (eq decision :retired) (setf (plan-entry-wait entry) 9))
+    (setf (plan-entry-decision entry) decision)))
+
+(defun remove-plan (state plan capacity-p &optional (decision :retired))
+  (decf (tier-state-plan-count state))
   (when (plan-candidate plan)
     (forget-region state (plan-candidate plan) capacity-p))
   (when (plan-spans plan)
     (loop for span across (plan-spans plan) when span do
       (forget-region state span capacity-p)))
-  (when capacity-p (incf (tier-state-plan-evictions state))))
+  (when capacity-p (incf (tier-state-plan-evictions state)))
+  (publish-decision (plan-owner plan) decision))
 
 (defun install-plan (state plan)
   (let* ((cache (tier-state-plan-cache state))
@@ -199,8 +243,9 @@ Use the lowest slot to break ties, independently of EQ hashes."
          (i (insertion-slot cache 64))
          (old (svref slots i)))
     (when old (remove-plan state old t))
-    (setf (svref slots i) plan
-          (gethash (plan-code plan) (tier-state-plans state)) plan)))
+    (setf (svref slots i) plan)
+    (incf (tier-state-plan-count state))
+    (publish-decision (plan-owner plan) plan)))
 
 (defun install-translation (state region runner)
   (let* ((cache (tier-state-unit-cache state))
@@ -216,57 +261,94 @@ Use the lowest slot to break ties, independently of EQ hashes."
     (setf (svref slots i) entry)
     (atomic-protocol:atomic-reference-swap (region-promotion region) entry)))
 
-(defun remember-miss (state code verdict)
-  ;; A first sighting (:SEEN), countdown, rejection (NIL) or runnerless
-  ;; dependency guard. History never links back to a resident or an instance.
-  (let ((history (tier-state-history state))
-        (i (tier-state-cursor state)))
-    (setf (svref history i) (cons code verdict)
-          (tier-state-cursor state) (mod (1+ i) (length history)))))
+(defun find-plan-entry (stripe context code)
+  ;; Under the stripe lock. Body result counts are integers, other
+  ;; contexts are label keywords. No list traversal or composite key.
+  (let ((table (gethash context (plan-stripe-tables stripe))))
+    (and table (gethash code table))))
 
-(defun check-admission (state code loop-p)
-  "On reuse return the history entry and its index for unlocked analysis."
-  (concurrency-protocol:with-lock ((tier-state-lock state))
-    (let* ((plan (gethash code (tier-state-plans state)))
-           (history (tier-state-history state))
-           (i (unless plan
-                (loop for j below (length history)
-                      for item = (svref history j)
-                      when (and item (eq code (car item))) return j))))
-      (cond (plan plan)
-            ((and i (integerp (cdr (svref history i))))
-             (incf (tier-state-plan-bypasses state))
-             (when (zerop (decf (cdr (svref history i))))
-               (setf (cdr (svref history i)) :seen))
-             (and loop-p :retry))
-            ((and i (cdr (svref history i)))
-             (values nil (svref history i) i))
-            (t
-             (incf (tier-state-plan-bypasses state))
-             (unless i
-               ;; When full, require ten sightings before displacing a plan.
-               ;; Count backedges so a single invocation can still heat up.
-               (remember-miss state code
-                              (if (= (hash-table-count (tier-state-plans state)) +plan-limit+)
-                                  8 :seen))
-               (and loop-p :retry)))))))
+(defun unlink-inactive-entry (entry)
+  ;; The deterministic ring is global to this engine. Skip active
+  ;; owners (at most +PLAN-LIMIT+), regardless of stripe distribution.
+  (unless (plan-p (plan-entry-decision entry))
+    (let* ((stripe (plan-entry-stripe entry))
+           (tables (plan-stripe-tables stripe))
+           (context (plan-entry-context entry)))
+      (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
+        (let ((table (gethash context tables)))
+          (remhash (plan-entry-code entry) table)
+          (when (zerop (hash-table-count table)) (remhash context tables))
+          (setf (plan-entry-decision entry) :expired))))))
 
-(defun finish-admission (state entry index plan verdict)
-  ;; Another thread may already have admitted this body or displaced its
-  ;; history entry. Never overwrite a newer decision based on stale analysis.
+(defun remember-observation (state stripe context code)
+  ;; First sighting always bypasses, even if another reader won the race.
   (concurrency-protocol:with-lock ((tier-state-lock state))
-    (let ((history (tier-state-history state))
-          (code (car entry)))
-      (or (gethash code (tier-state-plans state))
-          (if (and plan (eq entry (svref history index)))
-              (progn
-                (setf (svref history index) nil)
-                (install-plan state plan))
-              (progn
-                (incf (tier-state-plan-bypasses state))
-                (when (eq entry (svref history index))
-                  (setf (svref history index) (cons code verdict)))
-                nil))))))
+    (unless (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
+              (find-plan-entry stripe context code))
+      (loop with slots = (tier-state-index state)
+            for i = (tier-state-cursor state)
+            for old = (svref slots i) do
+              (setf (tier-state-cursor state) (mod (1+ i) (length slots)))
+              (when (or (null old) (unlink-inactive-entry old))
+                (let* ((tables (plan-stripe-tables stripe))
+                       (entry (make-plan-entry
+                               :code code :stripe stripe :context context
+                               :wait (if (= (tier-state-plan-count state) +plan-limit+) 8 0))))
+                  (unless old (incf (tier-state-index-count state)))
+                  (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
+                    (let ((table (or (gethash context tables)
+                                     (setf (gethash context tables)
+                                           (make-hash-table :test #'eq)))))
+                      (setf (gethash code table) entry (svref slots i) entry)))
+                  (return)))))))
+
+(defun probe-plan (stripe context code)
+  ;; Only cold observations, reactivation and guarded negatives need
+  ;; more work. An existing loop may retry at its next backedge.
+  (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
+    (let* ((entry (find-plan-entry stripe context code))
+           (decision (and entry (plan-entry-decision entry))))
+      (cond ((plan-p decision)
+             (incf (plan-stripe-hits stripe))
+             decision)
+            ((null entry)
+             (incf (plan-stripe-bypasses stripe))
+             :missing)
+            ((null decision)
+             (incf (plan-stripe-skips stripe))
+             (incf (plan-stripe-bypasses stripe))
+             nil)
+            ((or (plusp (plan-entry-wait entry)) (admission-ticket-p decision))
+             (when (plusp (plan-entry-wait entry)) (decf (plan-entry-wait entry)))
+             (incf (plan-stripe-bypasses stripe))
+             (and (eq context :loop) :retry))
+            (t (values entry decision))))))
+
+(defun bypass-entry (entry &optional guard)
+  (let ((stripe (plan-entry-stripe entry)))
+    (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
+      (when (and guard (eq guard (plan-entry-decision entry)))
+        (incf (plan-stripe-skips stripe)))
+      (incf (plan-stripe-bypasses stripe))))
+  nil)
+
+(defun reserve-admission (state entry prior ticket)
+  (concurrency-protocol:with-lock ((tier-state-lock state))
+    (when (eq prior (plan-entry-decision entry))
+      (unless (plan-entry-template entry) (incf (tier-state-preparations state)))
+      (publish-decision entry ticket))))
+
+(defun finish-admission (state entry prior ticket template plan rejection)
+  ;; An evicted ticket can never publish over a later observation.
+  (concurrency-protocol:with-lock ((tier-state-lock state))
+    (if (eq ticket (plan-entry-decision entry))
+        (progn
+          (setf (plan-entry-template entry) template)
+          (if plan
+              (prog1 (install-plan state plan)
+                (when (eq prior :retired) (incf (tier-state-restores state))))
+              (progn (publish-decision entry rejection) (bypass-entry entry))))
+        (bypass-entry entry))))
 
 (defun binary-form (op a b)
   (ecase op
@@ -317,7 +399,8 @@ from the real stack and push surviving outputs using normal stack growth."
          ,@(loop for value in (reverse stack) collect `(push-value run ,value))))))
 
 (defun owned-p (state plan)
-  (eq plan (gethash (plan-code plan) (tier-state-plans state))))
+  (declare (ignore state))
+  (eq plan (plan-entry-decision (plan-owner plan))))
 
 (defun promotion-delay (plan region)
   ;; Spans warming alongside a candidate will go idle if it compiles.
@@ -373,7 +456,7 @@ from the real stack and push surviving outputs using normal stack growth."
 
 (defun decline-promotion (state plan region unit transient)
   ;; Keep decoded spans even if the candidate fails. Without spans, move
-  ;; the rejection into bounded history instead of retaining an empty plan.
+  ;; the rejection into the index instead of retaining an empty plan.
   (let ((guard (and unit (loop-unit-dependencies unit) unit)))
     (cond (transient (atomic-protocol:atomic-reference-swap (region-promotion region) 8))
           ((plan-spans plan)
@@ -381,8 +464,7 @@ from the real stack and push surviving outputs using normal stack growth."
           (t
            (let ((slots (residency-slots (tier-state-plan-cache state))))
              (setf (svref slots (position plan slots)) nil))
-           (remove-plan state plan nil)
-           (remember-miss state (plan-code plan) guard)))))
+           (remove-plan state plan nil (and guard (loop-unit-dependencies guard)))))))
 
 (defun region-key (form unit act)
   "Detach the validated lambda, preserving all sharing of lexical names

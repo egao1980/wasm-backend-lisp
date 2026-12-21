@@ -122,10 +122,10 @@ The only supported signature variation is the number of i32 parameters."
                (inline-i32-p (first (cell-results cell))))
       cell)))
 
-(defun dependencies-current-p (unit act)
+(defun dependencies-current-p (dependencies act)
   ;; The function lock covers this check through the last operation in
   ;; the batch. A missing target can guard a cached rejection, too.
-  (loop for (index func arity) in (loop-unit-dependencies unit)
+  (loop for (index func arity) in dependencies
         for cell = (inline-target act index)
         always (and (eq func (and cell (cell-func cell)))
                     (eql arity (and cell (cell-nparams cell))))))
@@ -454,36 +454,63 @@ locals and the exact remaining allowance once, even on a partial iteration."
            (= (run-sp run) (act-base act))
            (eq (label-rest label) (label-code label)))))
 
-(defun analyze-admission (state entry run act label)
-  "A syntactic CALL or branch is only a hint. Verify a candidate-only
-plan before spending a slot. Never keep a generated form in history."
-  (let ((prior (cdr entry)))
-    (when (and (loop-unit-p prior)
-               (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
-                 (dependencies-current-p prior act)))
-      (return-from analyze-admission (values nil prior))))
-  (let ((plan (prepare-plan (car entry) (tier-state-compile-p state))))
-    (cond ((or (null plan)
-               (and (plan-spans plan)
-                    (not (and (plan-candidate plan) (candidate-profile (plan-candidate plan))))))
-           plan)
-          ((not (candidate-header-p (plan-candidate plan) run act label))
-           (values (and (plan-spans plan) plan) :seen))
-          (t
-           (multiple-value-bind (form unit transient)
-               (candidate-form (plan-candidate plan) act)
-             (cond (form plan)
-                   ((plan-spans plan) (setf (plan-candidate plan) nil) plan)
-                   (transient (values nil :seen))
-                   (t (values nil (and (loop-unit-dependencies unit) unit)))))))))
+(defun analyze-admission (entry template prior run act label)
+  ;; A syntactic CALL or branch is only a hint. Validate candidate-only
+  ;; plans before spending a slot. A retired template already passed
+  ;; this test. Actual promotion always lowers against current targets.
+  (when template
+    (let* ((plan (activate-plan entry template))
+           (candidate (plan-candidate plan))
+           (spans (plan-spans plan)))
+      (cond ((or (null candidate) (and spans (not (candidate-profile candidate)))) plan)
+            ((not (candidate-header-p candidate run act label))
+             (values (and spans plan) :seen))
+            ((eq prior :retired) plan)
+            (t
+             (multiple-value-bind (form unit transient) (candidate-form candidate act)
+               (cond (form plan)
+                     (spans
+                      (unless (or transient (loop-unit-dependencies unit))
+                        (setf (plan-candidate plan) nil))
+                      plan)
+                     (transient (values nil :seen))
+                     (t (values nil (loop-unit-dependencies unit))))))))))
+
+(defun admit-plan (state entry prior run act label)
+  (let ((ticket (make-admission-ticket))
+        (finished nil))
+    (unless (reserve-admission state entry prior ticket)
+      (return-from admit-plan (bypass-entry entry)))
+    (unwind-protect
+         (let ((template (or (plan-entry-template entry)
+                             (prepare-plan (plan-entry-code entry)
+                                           (plan-entry-context entry)
+                                           (tier-state-compile-p state)))))
+           (multiple-value-bind (plan rejection)
+               (analyze-admission entry template prior run act label)
+             (prog1 (finish-admission state entry prior ticket template plan rejection)
+               (setf finished t))))
+      (unless finished
+        (concurrency-protocol:with-lock ((tier-state-lock state))
+          (when (eq ticket (plan-entry-decision entry))
+            (publish-decision entry prior)))))))
 
 (defun plan-for (state run act label)
-  (multiple-value-bind (plan entry index)
-      (check-admission state (label-code label) (eq (label-kind label) :loop))
-    (if entry
-        (multiple-value-bind (new verdict) (analyze-admission state entry run act label)
-          (finish-admission state entry index new verdict))
-        plan)))
+  (let* ((code (label-code label))
+         (kind (label-kind label))
+         (context (if (eq kind :body) (act-nresults act) kind))
+         (stripes (tier-state-stripes state))
+         (stripe (svref stripes (mod (sxhash (car code)) (length stripes)))))
+    (multiple-value-bind (result prior) (probe-plan stripe context code)
+      (cond ((eq result :missing)
+             (remember-observation state stripe context code)
+             (and (eq context :loop) :retry))
+            ((not (plan-entry-p result)) result)
+            ((and (consp prior)
+                  (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
+                    (dependencies-current-p prior act)))
+             (bypass-entry result prior))
+            (t (admit-plan state result prior run act label))))))
 
 (defun run-unit (state plan run act label allowance)
   (let ((candidate (plan-candidate plan)))
@@ -500,7 +527,7 @@ plan before spending a slot. Never keep a generated form in history."
             (multiple-value-bind (done calls edges nested-p)
                 (if (loop-unit-dependencies unit)
                     (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
-                      (if (dependencies-current-p unit act)
+                      (if (dependencies-current-p (loop-unit-dependencies unit) act)
                           (execute-unit)
                           (progn (setf stale-p t) nil)))
                     (execute-unit))

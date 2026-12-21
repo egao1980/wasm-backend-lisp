@@ -1,5 +1,5 @@
 (defsystem "wasm-backend-lisp"
-  :version "0.11.0"
+  :version "0.12.0"
   :description "WebAssembly interpreter in Common Lisp for wasm-protocol: live frames, traps as conditions with restarts, stepping, sessions saved as .wasm"
   :author "Nikolai Matiushev"
   :license "MIT"
@@ -13,6 +13,7 @@
                (:file "numbers")
                (:file "ops")
                (:file "tiers")
+               (:file "loops")
                (:file "gc")
                (:file "simd")
                (:file "call")

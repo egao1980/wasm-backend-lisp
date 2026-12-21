@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. The default remains `:interpreter`. In 0.21.0 the compact tier runs code directly from wasm-protocol 0.20.0.
+Choose an execution tier when creating the engine. The default remains `:interpreter`. In 0.22.0 the compact tier runs code directly from wasm-protocol 0.21.0.
 
 | Tier | What it does |
 |---|---|
@@ -375,7 +375,9 @@ One run on Apple Silicon with SBCL 2.6.11 and wasm-protocol 0.18.0 gave these re
 | 100,000 f32 multiply and add pairs | 68.91 | 37.26 | 1.85× | 51.2 → 12.8 |
 | 100,000 f64 multiply and add pairs | 93.57 | 48.40 | 1.93× | 107.2 → 57.5 |
 
-The interpreter grows small initial stacks on demand and reuses block records and one retired activation within the current call. Debugger-visible activations retain their identity. Float addition and multiplication use integer significands and round once, keeping the same bit-level behavior across Lisps. Whole applications also pay for memory copies, host callbacks, and module loading, so their speedups will vary.
+The interpreter grows small initial stacks on demand and reuses block records and unobserved activations within the current call. The lazily allocated cache holds up to two frames per local count from 0 to 63 and two more for larger functions. It reuses a local vector only when its length matches, resetting parameters and locals on entry. Evaluation frames that borrow locals stay outside the cache. Debugger-visible activations retain their identity. Float addition and multiplication use integer significands and round once, keeping the same bit-level behavior across Lisps. Whole applications also pay for memory copies, host callbacks, and module loading, so their speedups will vary.
+
+Width-specific integer handlers reduce temporary large integers, especially on 64-bit shifts. See the [CPython and Brotli allocation measurements](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#allocation-by-phase) for per-phase results and reproduction commands.
 
 ## License
 

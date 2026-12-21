@@ -196,3 +196,43 @@
     (ok (typep error 'wasm-validation-error))
     (when (typep error 'wasm-validation-error)
       (ok (eq :i32.add (instruction-op (wasm-validation-error-instruction error)))))))
+
+(deftest compact-i64-shift-boundaries
+  (let* ((wat "(module
+                (func (export \"shift\") (param i64 i64) (result i64 i64)
+                  local.get 0 local.get 1 i64.shl
+                  local.get 0 local.get 1 i64.shr_u))")
+         (bytes (write-wasm (read-wat wat)))
+         (module (wasm-backend-lisp:compact-module (read-wasm bytes :compact t)))
+         (app (instantiate (make-instance 'lisp-engine :execution-tier :compact) module))
+         (sign (ash 1 63))
+         (modulus (ash 1 64)))
+    (flet ((signed (x) (- (mod (+ x sign) modulus) sign)))
+      (dolist (a (list (- sign) (1+ (- sign)) -255 -1 0 1 255 (1- sign)))
+        (dolist (b (list (- sign) -129 -64 -1 0 1 31 32 61 62 63 64 65 128 (1- sign)))
+          (let ((scale (ash 1 (mod b 64))))
+            (ok (equal (list (signed (* a scale))
+                             (signed (floor (mod a modulus) scale)))
+                       (invoke app "shift" (list a b))))))))))
+
+(deftest reused-frame-locals
+  ;; Match total local counts with different parameter counts, then force
+  ;; two different lengths through the large-frame bucket.
+  (let* ((wat (format nil "(module
+            (func $dirty (param i32 i32))
+            (func $clean (param i32) (result i32) (local i32)
+              local.get 0 local.get 1 i32.add)
+            (func $large (local ~{~A ~}) i32.const 99 local.set 64)
+            (func $larger (result i32) (local ~{~A ~}) local.get 65)
+            (func (export \"probe\") (result i32 i32)
+              i32.const 2 i32.const 77 call $dirty
+              i32.const 11 call $clean
+              call $large call $larger))"
+                      (make-list 65 :initial-element "i32")
+                      (make-list 66 :initial-element "i32")))
+         (bytes (write-wasm (read-wat wat))))
+    (dolist (tier '(:interpreter :compact))
+      (let* ((raw (read-wasm bytes :compact (eq tier :compact)))
+             (module (if (eq tier :compact) (wasm-backend-lisp:compact-module raw) raw))
+             (app (instantiate (make-instance 'lisp-engine :execution-tier tier) module)))
+        (ok (equal '(11 0) (invoke app "probe" nil)))))))

@@ -153,8 +153,13 @@ exhausted, interrupted); the frame restarts come from the outermost call."
 (defvar *free-labels* nil
   "Recyclable label list cells, dynamically bound per outermost interpreter call.")
 
-(defvar *spare-act* nil
-  "One retired, unobserved activation per call. A frame view must never become live again.")
+(defconstant +frame-buckets+ 65
+  "Exact sizes 0 through 63, plus a shared bucket for larger frames.")
+
+(defvar *spare-acts* nil
+  "Bound to NIL for each outermost call. Lazily hold up to two retired
+activations per size for functions with fewer than 64 slots and one
+shared bucket for larger functions.")
 
 (defun open-label (kind code height arity outer)
   "Link a fresh or fully reset label onto OUTER."
@@ -181,12 +186,17 @@ exhausted, interrupted); the frame restarts come from the outermost call."
                  (cdr link) *free-labels*
                  *free-labels* link)))
 
-(defun retire-act (act)
+(defun retire-act (act &optional (reuse t))
   (close-labels act nil)
-  ;; Debugger views rely on activation identity. Evaluations borrow a live
-  ;; frame's locals, so those arrays must never enter the cache either.
-  (unless (or (act-view act) (act-eval-p act))
-    (setf *spare-act* act)))
+  ;; An observed activation must never become live again. Evaluation
+  ;; frames borrow the stopped frame's locals and cannot own a slot.
+  (when (and reuse (not (act-view act)) (not (act-eval-p act)))
+    (let* ((locals (act-locals act))
+           (slot (min (1- +frame-buckets+) (length locals)))
+           (pool (or *spare-acts*
+                     (setf *spare-acts* (make-array (* 2 +frame-buckets+) :initial-element nil)))))
+      (setf (svref pool (+ slot +frame-buckets+)) (svref pool slot)
+            (svref pool slot) act))))
 
 (defun push-act (run cell entry-p)
   "Push a frame running CELL, its arguments taken from the operand stack (they
@@ -205,7 +215,9 @@ the callee."
            (entry (current-compact-entry cell))
            (template (if entry (compact-entry-locals entry) (cell-locals cell)))
            (size (+ np (length template)))
-           (spare *spare-act*)
+           (pool *spare-acts*)
+           (slot (min (1- +frame-buckets+) size))
+           (spare (and pool (svref pool slot)))
            (locals (if (and spare (= size (length (act-locals spare))))
                        (act-locals spare)
                        (make-array size)))
@@ -215,7 +227,9 @@ the callee."
            (nresults (cell-nresults cell))
            (code (if entry (compact-entry-code entry) (func-body func)))
            (body (open-label :body code argstart nresults nil)))
-      (setf *spare-act* nil)
+      (when spare
+        (setf (svref pool slot) (svref pool (+ slot +frame-buckets+))
+              (svref pool (+ slot +frame-buckets+)) nil))
       (case np
         (0)
         (1 (setf (svref locals 0) (svref (run-stack run) argstart)))
@@ -256,7 +270,7 @@ goes past its call."
           (run-depth run) depth)
     (unless (act-entry-p act)
       (advance (first (act-labels (top-act run)))))
-    (retire-act act)))
+    (retire-act act (plusp depth))))
 
 (defun branch (run act depth)
   "Branch to label DEPTH (0 innermost) of ACT. Returns :JUMP."

@@ -32,66 +32,94 @@
 (defconstant +many-args+ #x3000)
 (defconstant +extra+ #x4000)
 
-(defun pack-arm (nodes)
-  (when nodes
-    (let* ((n (length nodes))
-           (tags (make-array n :element-type '(unsigned-byte 16)))
-           (operands (make-array n)))
-      (loop for node in nodes for i from 0
-            for op = (instruction-op node)
-            for args = (instruction-args node)
-            for tag = (gethash op *compact-ids* 0)
-            for arg = (first args)
-            for use = (instruction-block-type node)
-            do (when (plusp (sbit *compact-direct* tag))
-                 (incf tag +direct+))
-               (cond ((null args))
-                     ((rest args)
-                      (incf tag +many-args+)
-                      (setf arg (coerce args 'simple-vector)))
-                     ((and (typep arg 'idx) (null (idx-name arg)))
-                      (incf tag +index-arg+)
-                      (setf arg (idx-value arg)))
-                     (t (incf tag +single-arg+)))
-               (when (or (zerop (logand tag #xfff))
-                         (member op '(:block :loop :if :try_table))
-                         (instruction-label node) use
-                         (instruction-body node) (instruction-else node)
-                         (node-comments node) (node-trailing-comments node)
-                         (instruction-else-trailing-comments node))
-                 (incf tag +extra+)
-                 (setf arg (make-packed-extra
-                            :op op :argument arg :label (instruction-label node)
-                            :type use
-                            :nparams (cond ((not use) 0)
-                                           ((not (type-use-index use)) (length (type-use-params use))))
-                            :nresults (if use (length (type-use-results use)) 0)
-                            :body (pack-arm (instruction-body node))
-                            :else (pack-arm (instruction-else node))
-                            :comments (node-comments node)
-                            :trailing (node-trailing-comments node)
-                            :else-trailing (instruction-else-trailing-comments node))))
-               (setf (aref tags i) tag (svref operands i) arg))
-      (make-packed-arm :tags tags :operands operands))))
+(defun pack-arm (source)
+  "Prepare one sequence without expanding protocol code. Advance a list
+tail on ordinary modules so linked bodies also take linear time."
+  (let ((n (code-length source)))
+    (when (plusp n)
+      (let ((tags (make-array n :element-type '(unsigned-byte 16)))
+            (operands (make-array n))
+            (tail (and (listp source) source)))
+        (dotimes (i n)
+          (multiple-value-bind (op args use body alt label comments trailing else-trailing)
+              (if tail (multiple-value-prog1 (code-values tail 0) (setf tail (cdr tail)))
+                  (code-values source i))
+            (let ((tag (gethash op *compact-ids* 0))
+                  (arg (first args)))
+              (when (plusp (sbit *compact-direct* tag))
+                (incf tag +direct+))
+              (cond ((null args))
+                    ((rest args)
+                     (incf tag +many-args+)
+                     (setf arg (coerce args 'simple-vector)))
+                    ((and (typep arg 'idx) (null (idx-name arg)))
+                     (incf tag +index-arg+)
+                     (setf arg (idx-value arg)))
+                    (t (incf tag +single-arg+)))
+              (when (or (zerop (logand tag #xfff))
+                        (member op '(:block :loop :if :try_table))
+                        label use
+                        body alt
+                        comments trailing
+                        else-trailing)
+                (incf tag +extra+)
+                (setf arg (make-packed-extra
+                           :op op :argument arg :label label
+                           :type use
+                           :nparams (cond ((not use) 0)
+                                          ((not (type-use-index use)) (length (type-use-params use))))
+                           :nresults (if use (length (type-use-results use)) 0)
+                           :body (pack-arm body)
+                           :else (pack-arm alt)
+                           :comments comments
+                           :trailing trailing
+                           :else-trailing else-trailing)))
+              (setf (aref tags i) tag (svref operands i) arg))))
+        (make-packed-arm :tags tags :operands operands)))))
 
-(defun unpack-position (arm position)
+(defmethod func-code ((func packed-func))
+  (packed-code func))
+
+(defmethod code-length ((arm packed-arm))
+  (length (packed-arm-tags arm)))
+
+;; Compact sequences expose immutable arguments. Most indices in code
+;; refer to a small set of locals or nearby labels, across multiple passes.
+(defparameter *small-index-args*
+  (coerce (loop for i below 256 collect (list (make-idx i))) 'simple-vector))
+
+(defmethod code-values ((arm packed-arm) position)
   (let* ((tag (aref (packed-arm-tags arm) position))
          (value (svref (packed-arm-operands arm) position))
          (extra (and (logtest tag +extra+) value))
          (arg (if extra (packed-extra-argument extra) value)))
-    (make-instance 'packed-view
-                   :arm arm :position position
-                   :op (if extra (packed-extra-op extra)
-                           (svref *compact-ops* (logand tag #xfff)))
-                   :args (case (ldb (byte 2 12) tag)
-                           (1 (list arg))
-                           (2 (list (make-idx arg)))
-                           (3 (coerce arg 'list)))
-                   :label (and extra (packed-extra-label extra))
-                   :block-type (and extra (packed-extra-type extra))
-                   :comments (and extra (packed-extra-comments extra))
-                   :trailing-comments (and extra (packed-extra-trailing extra))
-                   :else-trailing-comments (and extra (packed-extra-else-trailing extra)))))
+    (values (if extra (packed-extra-op extra)
+                (svref *compact-ops* (logand tag #xfff)))
+            (case (ldb (byte 2 12) tag)
+              (1 (list arg))
+              (2 (if (typep arg '(unsigned-byte 8))
+                     (svref *small-index-args* arg)
+                     (list (make-idx arg))))
+              (3 (coerce arg 'list)))
+            (and extra (packed-extra-type extra))
+            (and extra (packed-extra-body extra))
+            (and extra (packed-extra-else extra))
+            (and extra (packed-extra-label extra))
+            (and extra (packed-extra-comments extra))
+            (and extra (packed-extra-trailing extra))
+            (and extra (packed-extra-else-trailing extra)))))
+
+(defun unpack-position (arm position)
+  (multiple-value-bind (op args use body alt label comments trailing else-trailing)
+      (code-values arm position)
+    (declare (ignore body alt))
+    (make-instance 'packed-view :arm arm :position position
+                                :op op :label label
+                                :args (if (= 2 (ldb (byte 2 12) (aref (packed-arm-tags arm) position)))
+                                          (list (make-idx (idx-value (first args))))
+                                          args) :block-type use
+                                :comments comments :trailing-comments trailing
+                                :else-trailing-comments else-trailing)))
 
 (defun unpack-arm (arm)
   (when arm
@@ -119,7 +147,7 @@
   (if (and (typep field 'func) (not (typep field 'packed-func)))
       (make-instance 'packed-func
                      :name (func-name field) :type-use (func-type-use field)
-                     :locals (func-locals field) :code (pack-arm (func-body field))
+                     :locals (func-locals field) :code (pack-arm (func-code field))
                      :comments (node-comments field)
                      :trailing-comments (node-trailing-comments field))
       field))

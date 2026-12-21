@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. The default remains `:interpreter`. Version 0.19.0 adds `:compact` for smaller retained code and direct dispatch.
+Choose an execution tier when creating the engine. The default remains `:interpreter`. In 0.20.0 the compact tier accepts the position-based reader from wasm-protocol 0.19.0.
 
 | Tier | What it does |
 |---|---|
@@ -56,12 +56,14 @@ Choose an execution tier when creating the engine. The default remains `:interpr
 
 ```lisp
 (let* ((engine (make-instance 'wasm-backend-lisp:lisp-engine :execution-tier :compact))
-       (module (wasm-backend-lisp:compact-module (stack-wasm:read-wasm #p"app.wasm")))
+       (module (wasm-backend-lisp:compact-module (stack-wasm:read-wasm #p"app.wasm" :compact t)))
        (instance (stack-wasm:instantiate engine module)))
   (values instance (wasm-backend-lisp:execution-statistics engine)))
 ```
 
-Call `compact-module` before instantiation to let the original instruction tree become collectible. If you pass an ordinary module directly to a compact engine, the instance still references that module. The compact representation uses a 16-bit tag and an operand vector for each sequence, plus metadata for nested control and annotations. The loader still builds the decoded module first. Validation and inspection can allocate temporary instruction objects.
+Use both steps for a binary. The reader decodes defined functions into portable compact sequences. `compact-module` prepares the engine's 16-bit tags, operands and block signatures. It copies by position so the original portable sequences can be collected. Validation checks the prepared sequences directly. Global initializers and segment expressions keep their ordinary representation.
+
+Ordinary WAT and existing modules remain valid inputs to `compact-module`. If you give an ordinary module directly to a compact engine, the instance keeps a reference to the original tree. Explicit inspection and debugger stops still expose ordinary instructions. See the [loading and validation measurements](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#direct-binary-loading-and-validation).
 
 The counter `:compact-dispatches` records instructions handled directly, excluding interpreter fallbacks, and is published on return from the outermost call. A stopped frame keeps its old definition. New calls through a saved export see the replacement. See the [live edit and benchmarks](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compact-instructions-and-direct-dispatch).
 

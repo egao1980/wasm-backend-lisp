@@ -50,7 +50,7 @@
             (ok (equal (list x) (invoke i "load" (list y))))))))))
 
 (deftest tier-fuel-and-traps
-  (dolist (tier '(:interpreter :predecoded :compiled))
+  (dolist (tier '(:interpreter :predecoded :compiled :compact))
     (let* ((i (tier-instance tier))
            (c (caught (invoke i "count" '(3) :fuel 15))))
       (ok (null (invoke i "count" '(3) :fuel 16)))
@@ -78,7 +78,7 @@
                                :type 'wasm-memory-out-of-bounds))))))
 
 (deftest tier-interactive-edit-and-redefine
-  (dolist (tier '(:interpreter :predecoded :compiled))
+  (dolist (tier '(:interpreter :predecoded :compiled :compact))
     (let* ((i (tier-instance tier)) (inc (instance-export i "inc"))
            (bp (add-breakpoint inc)) (seen nil))
       (ok (equal '(13)
@@ -100,7 +100,7 @@
       (ok (equal '(13) (invoke i "call" '(3)))))))
 
 (deftest tier-live-body-replacement
-  (dolist (tier '(:interpreter :predecoded :compiled))
+  (dolist (tier '(:interpreter :predecoded :compiled :compact))
     (let* ((i nil)
            (update nil)
            (hook (host '() '()
@@ -128,3 +128,22 @@
       (ok (eql 0 (getf stats :compiled-runs)))
       (ok (eql 0 (getf stats :compilations)))
       (ok (eql 0 (getf stats :predecoded-runs))))))
+
+(deftest compact-dispatch-and-replay
+  (let ((ref (tier-instance :interpreter)) (counts nil))
+    (ok (zerop (getf (wasm-backend-lisp:execution-statistics
+                      (instance-engine ref)) :compact-dispatches -1)))
+    (dotimes (pass 2)
+      (let* ((item (handler-case (tier-instance :compact) (type-error (e) e))))
+        (ok (typep item 'wasm-instance))
+        (when (typep item 'wasm-instance)
+          (dolist (v '(0 -1 2147483647 -2147483648 65537 -19))
+            (ok (equal (invoke ref "mix" (list v 7)) (invoke item "mix" (list v 7))))
+            (ok (equal (invoke ref "float" (list v)) (invoke item "float" (list v))))
+            (invoke item "store" (list 5 v))
+            (ok (equal (list v) (invoke item "load" '(5)))))
+          (let ((n (getf (wasm-backend-lisp:execution-statistics
+                          (instance-engine item)) :compact-dispatches 0)))
+            (ok (> n 4096) "directly dispatch the loop body")
+            (push n counts)))))
+    (ok (and (= 2 (length counts)) (apply #'= counts)))))

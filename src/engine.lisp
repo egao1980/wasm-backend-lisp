@@ -165,6 +165,7 @@ Other counters are cumulative. All stay zero in the interpreter."
                 :plan-index-skips skips
                 :plan-preparations preparations
                 :plan-restores restores
+                :immutable-plan-reuses restores
                 :region-cache-entries (region-cache-occupancy (and state (tier-state-region-cache state)))
                 :region-cache-hits (count-of #'tier-state-cache-hits)
                 :region-cache-misses (count-of #'tier-state-cache-misses)

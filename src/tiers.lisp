@@ -17,8 +17,7 @@
   ;; (runnerless loop unit) or a published translation.
   (promotion (atomic-protocol:make-atomic-reference :value 8)))
 
-(defstruct (span (:include region))
-  ops tail max-local)
+(defstruct (span-state (:include region)) spec)
 
 (defconstant +loop-length+ 64)
 
@@ -65,7 +64,10 @@
 (defstruct admission-ticket)
 
 (defstruct (plan (:include resident))
-  owner spans candidate)
+  owner spans candidate
+  ;; A published directory and its pages never change. Only promotion
+  ;; state inside each page is mutable, and only within this residency.
+  (span-states (atomic-protocol:make-atomic-reference :value nil)))
 
 (defun decode-op (node)
   "Only nontrapping operations. Each handler takes RUN, ACT and its
@@ -167,22 +169,17 @@ instructions have no entry, so even partial execution resumes precisely."
                              (some #'region-instruction-p code))))))))
 
 (defun activate-plan (entry template)
-  ;; The position vector and all promotion/profile state are private
-  ;; to this residency. An evicted plan can still be in a live frame.
-  (flet ((activate-span (spec)
-           (when spec
-             (make-span :ops (span-spec-ops spec) :tail (span-spec-tail spec)
-                        :max-local (span-spec-max-local spec)))))
-    (let ((spans (plan-template-spans template))
-          (size (plan-template-size template)))
-      (make-plan :owner entry
-                 :spans (when spans (map 'simple-vector #'activate-span spans))
-                 :candidate (when size
-                              (make-candidate
-                               :code (plan-entry-code entry)
-                               :size size :loop-p (eq :loop (plan-entry-context entry))
-                               :profile (when (plan-template-profile-p template)
-                                          (make-edge-profile))))))))
+  ;; A live frame may keep this residency after eviction. Only immutable
+  ;; data can be shared with the next one.
+  (let ((size (plan-template-size template)))
+    (make-plan :owner entry
+               :spans (plan-template-spans template)
+               :candidate (when size
+                            (make-candidate
+                             :code (plan-entry-code entry)
+                             :size size :loop-p (eq :loop (plan-entry-context entry))
+                             :profile (when (plan-template-profile-p template)
+                                        (make-edge-profile)))))))
 
 (defun note-reuse (entry)
   ;; Approximate under contention. A late hit only touches the old version.
@@ -257,9 +254,11 @@ instructions have no entry, so even partial execution resumes precisely."
 (defun remove-plan (state plan capacity-p &optional (decision :retired))
   (when (plan-candidate plan)
     (forget-region state (plan-candidate plan) capacity-p))
-  (when (plan-spans plan)
-    (loop for span across (plan-spans plan) when span do
-      (forget-region state span capacity-p)))
+  (let ((pages (atomic-protocol:atomic-reference-swap (plan-span-states plan) nil)))
+    (when pages
+      (loop for page across pages when page do
+        (loop for region across page when region do
+          (forget-region state region capacity-p)))))
   (when capacity-p (incf (tier-state-plan-evictions state)))
   (publish-decision (plan-owner plan) decision))
 
@@ -418,11 +417,39 @@ from the real stack and push surviving outputs using normal stack growth."
   (declare (ignore state))
   (eq plan (plan-entry-decision (plan-owner plan))))
 
+(defconstant +span-page-size+ 16)
+
+(defun add-span-state (root pages i j spec)
+  ;; Called under the tier lock. Copy only the directory and the affected
+  ;; page of pointers. All existing promotion state keeps its identity.
+  (let* ((new (if pages (copy-seq pages)
+                  (make-array (ceiling +plan-length+ +span-page-size+) :initial-element nil)))
+         (old (svref new i))
+         (page (if old (copy-seq old) (make-array +span-page-size+ :initial-element nil)))
+         (region (make-span-state :spec spec)))
+    (setf (svref page j) region (svref new i) page)
+    (atomic-protocol:atomic-reference-swap root new)
+    region))
+
+(defun span-promotion-state (state plan pos spec)
+  ;; A compiled hit needs only one snapshot. First use must recheck
+  ;; membership and the latest page after acquiring the tier lock.
+  (multiple-value-bind (i j) (floor pos +span-page-size+)
+    (let ((root (plan-span-states plan)))
+      (flet ((lookup (pages)
+               (let ((page (and pages (svref pages i))))
+                 (and page (svref page j)))))
+        (or (lookup (atomic-protocol:atomic-reference-value root))
+            (concurrency-protocol:with-lock ((tier-state-lock state))
+              (when (owned-p state plan)
+                (let ((pages (atomic-protocol:atomic-reference-value root)))
+                  (or (lookup pages) (add-span-state root pages i j spec))))))))))
+
 (defun promotion-delay (plan region)
   ;; Spans warming alongside a candidate will go idle if it compiles.
   ;; Do not compile those fragments earlier than the enclosing body.
   (let* ((candidate (plan-candidate plan))
-         (size (if candidate (candidate-size candidate) (length (span-ops region)))))
+         (size (if candidate (candidate-size candidate) (length (span-spec-ops (span-state-spec region))))))
     (* 2 (max 0 (- size 24)))))
 
 (defun reserve-promotion (state plan region initial-p)
@@ -558,7 +585,7 @@ clear only our own ticket. Retirement permanently ends plan ownership."
          (multiple-value-bind (form unit transient)
              (if (candidate-p region)
                  (candidate-form region act)
-                 (span-form (span-ops region)))
+                 (span-form (span-spec-ops (span-state-spec region))))
            (multiple-value-bind (function hit)
                (when form (region-function state form unit act))
              (concurrency-protocol:with-lock ((tier-state-lock state))
@@ -608,18 +635,20 @@ clear only our own ticket. Retirement permanently ends plan ownership."
 The next loop iteration refreshes ISP before any stop or trapping op."
   (let* ((spans (plan-spans plan))
          (pos (label-pos label))
-         (span (and (< pos (length spans)) (svref spans pos))))
-    (when (and span (< (span-max-local span) (length (act-locals act)))
-               (<= (length (span-ops span)) allowance))
-      (let* ((ops (span-ops span))
-             (runner (and (tier-state-compile-p state) (generated-runner state plan span act))))
+         (spec (and (< pos (length spans)) (svref spans pos))))
+    (when (and spec (< (span-spec-max-local spec) (length (act-locals act)))
+               (<= (length (span-spec-ops spec)) allowance))
+      (let* ((ops (span-spec-ops spec))
+             (region (and (tier-state-compile-p state)
+                          (span-promotion-state state plan pos spec)))
+             (runner (and region (generated-runner state plan region act))))
         (if runner
             (funcall runner run act)
             (loop for entry across ops do
               (funcall (decoded-handler entry) run act (decoded-operand entry))))
         (decf (run-countdown run) (length ops))
         (incf (label-pos label) (length ops))
-        (setf (label-rest label) (span-tail span))
+        (setf (label-rest label) (span-spec-tail spec))
         (atomic-protocol:atomic-reference-update
          (if runner (tier-state-generated state) (tier-state-prepared state)) #'1+)
         t))))

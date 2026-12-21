@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. Version 0.15.0 adds profile-guided regions to `:compiled`. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. Version 0.16.0 adds an optional persistent region cache and estimates compilation cost in `:compiled`. The default remains `:interpreter`.
 
 | Tier | What it does |
 |---|---|
@@ -88,7 +88,27 @@ Each iteration reserves enough fuel and time before the next poll for the longes
 
 Use `execution-statistics` to check whether a loop compiled. `:loop-compilations` counts generated loops, `:loop-runs` counts entries that completed at least one iteration, and `:loop-iterations` counts completed iterations. The aggregate compilation and execution counts include loop units and entries.
 
+### Reusing compiled regions
+
+Keep a cache alive across engine lifetimes to reuse generated loops. The same cache works after reparsing the Wasm. Each engine still owns its plans, debugger state and runtime checks.
+
+```lisp
+(defparameter *regions* (make-instance 'wasm-backend-lisp:region-cache :capacity 128))
+
+(defun make-wasm-engine ()
+  (make-instance 'wasm-backend-lisp:lisp-engine
+                 :execution-tier :compiled :region-cache *regions*))
+```
+
+The optional cache holds up to 128 entries by default and accepts any positive integer capacity. It evicts the oldest entry first. A hit requires an exact match of the generated loop and its context after normalizing temporary names. The engine still warms up and checks the candidate. It installs the saved function with fresh local guards. Straight-line spans and code with live call dependencies stay local. Supplying no cache or NIL leaves persistent reuse off.
+
+In `execution-statistics`, `:region-cache-entries` reports shared occupancy. `:region-cache-hits`, `:region-cache-misses` and `:region-cache-evictions` report installations from cache, failed lookups and replacements by this engine. Hits do not increment `:compilations`. Reuse mainly helps repeated compilation costs. Match the input mix and engine lifetime to the application when benchmarking.
+
+The [Brotli demo](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#persistent-regions) measures first and repeated calls in fresh engines and after restoring a trusted SBCL core. Persistence between processes uses the host's saved image. The backend neither writes native code to disk automatically nor loads cache files.
+
 ### Adaptive caches
+
+The compiled tier estimates cost by body size. Each instruction above 24 adds two eligible visits to the base threshold. Spans in a candidate use its size so they wait while the enclosing loop warms up. `:compilation-deferrals` counts initial promotion attempts delayed for size.
 
 Each engine keeps at most 128 resident plans and 64 generated units. A bounded history of 256 recent misses records first sightings and rejected code. A plan normally needs a second visit. Once the plan cache fills, admission requires ten sightings while the entry stays in history. A loop backedge counts as another visit, so a long loop can compile during its first invocation.
 

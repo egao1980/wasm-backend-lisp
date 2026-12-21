@@ -25,7 +25,8 @@
 (defun direct-op-p (op)
   ;; The scalar families have no node-dependent operations apart from
   ;; constants and memory access, which take their operand directly.
-  (or (member op '(:local.get :local.set :local.tee :block :loop :if :try_table
+  (or (member op '(:local.get :local.set :local.tee :global.get :global.set
+                   :block :loop :if :try_table
                    :br :br_if :br_table :return :call :return_call
                    :call_indirect :return_call_indirect :drop :select :nop
                    :unreachable))
@@ -42,55 +43,75 @@
                  (:try_table :block)
                  (otherwise op)))
          (code (if (eq kind :else) (packed-extra-else extra) (packed-extra-body extra))))
-    (multiple-value-bind (params results)
-        (type-signature (act-instance act) (packed-extra-type extra))
-      (enter-block run act kind code (length params) (length results)))
+    (if (packed-extra-nparams extra)
+        (enter-block run act kind code (packed-extra-nparams extra) (packed-extra-nresults extra))
+        (multiple-value-bind (params results)
+            (type-signature (act-instance act) (packed-extra-type extra))
+          (enter-block run act kind code (length params) (length results))))
     (when (eq op :try_table)
       (setf (label-catches (first (act-labels act))) (packed-extra-argument extra)))
     :jump))
 
-(defun compact-jump-p (run act arm pos)
-  "The normal interpreter has already polled and charged this instruction.
-Return true only if control moved, regardless of the value of a local."
-  (declare (type packed-arm arm) (type fixnum pos))
-  (let* ((tag (aref (packed-arm-tags arm) pos))
-         (id (logand tag #xfff))
-         (value (svref (packed-arm-operands arm) pos))
-         (arg (if (logtest tag +extra+) (packed-extra-argument value) value))
-         (op (svref *compact-ops* id)))
-    (when (zerop (sbit *compact-direct* id))
-      (let ((node (unpack-position arm pos)))
-        (return-from compact-jump-p
-          (eq :jump (funcall (or (svref *compact-handlers* id)
-                                 (op-handler (instruction-op node)))
-                             run act node)))))
-    (incf (run-compact-dispatches run))
-    (case op
-      (:local.get (push-value run (svref (act-locals act) (idx-n arg))))
-      (:local.set (setf (svref (act-locals act) (idx-n arg)) (pop-value run)))
-      (:local.tee (setf (svref (act-locals act) (idx-n arg)) (peek-value run)))
-      ((:i32.const :i64.const) (push-value run arg))
-      (:f32.const (push-value run (make-wasm-float :f32 arg)))
-      (:f64.const (push-value run (make-wasm-float :f64 arg)))
-      (otherwise
-       (return-from compact-jump-p
-         (eq :jump
-             (case op
-               ((:block :loop :if :try_table) (compact-control run act op value))
-               (:br (branch run act (idx-n arg)))
-               (:br_if (unless (zerop (pop-value run)) (branch run act (idx-n arg))))
-               (:br_table
-                (let ((idx (ux (pop-value run) 32)))
-                  (branch run act (idx-n (if (simple-vector-p arg)
-                                             (svref arg (min idx (1- (length arg))))
-                                             arg)))))
-               ((:call :return_call :call_indirect :return_call_indirect)
-                (let ((callee (if (member op '(:call :return_call))
-                                  (aref (instance-funcs (act-instance act)) (idx-n arg))
-                                  (indirect-callee run act (svref arg 0) (svref arg 1)))))
-                  (if (member op '(:return_call :return_call_indirect))
-                      (tail-call-extern run act callee)
-                      (call-extern run callee))))
-               (otherwise
-                (funcall (the function (svref *compact-handlers* id)) run act arg)))))))
-    nil))
+(defun run-packed-arm (run act label arm)
+  "Stay in this arm until a jump, end or poll. Publish the exact position,
+stack boundary and remaining fuel before each potentially trapping operation."
+  (declare (type run run) (type activation act) (type label label)
+           (type packed-arm arm))
+  (let* ((tags (packed-arm-tags arm))
+         (operands (packed-arm-operands arm))
+         (end (length tags))
+         (ops (the simple-vector *compact-ops*))
+         (handlers (the simple-vector *compact-handlers*)))
+    (loop for pos of-type fixnum from (label-pos label) below end
+          for left of-type fixnum = (run-countdown run)
+          for tag = (aref tags pos)
+          for id = (logand tag #xfff)
+          for value = (svref operands pos)
+          for arg = (if (logtest tag +extra+) (packed-extra-argument value) value)
+          for op = (svref ops id)
+          while (plusp left)
+          do (setf (run-countdown run) (1- left)
+                   (run-isp run) (run-sp run))
+             (cond
+               ((not (logtest tag +direct+))
+                (let ((node (unpack-position arm pos)))
+                  (when (eq :jump (funcall (or (svref handlers id)
+                                               (op-handler (instruction-op node)))
+                                           run act node))
+                    (return))))
+               (t
+                (incf (run-compact-dispatches run))
+                (case op
+                  (:local.get (push-value run (svref (act-locals act) (idx-n arg))))
+                  (:local.set (setf (svref (act-locals act) (idx-n arg)) (pop-value run)))
+                  (:local.tee (setf (svref (act-locals act) (idx-n arg)) (peek-value run)))
+                  ((:i32.const :i64.const) (push-value run arg))
+                  (:f32.const (push-value run (make-wasm-float :f32 arg)))
+                  (:f64.const (push-value run (make-wasm-float :f64 arg)))
+                  (otherwise
+                   (when (eq :jump
+                             (case op
+                               ((:block :loop :if :try_table) (compact-control run act op value))
+                               (:global.get (read-global-operand run act arg))
+                               (:global.set (write-global-operand run act arg))
+                               (:br (branch run act (idx-n arg)))
+                               (:br_if (unless (zerop (pop-value run)) (branch run act (idx-n arg))))
+                               (:br_table
+                                (let ((idx (ux (pop-value run) 32)))
+                                  (branch run act (idx-n (if (simple-vector-p arg)
+                                                             (svref arg (min idx (1- (length arg))))
+                                                             arg)))))
+                               ((:call :return_call :call_indirect :return_call_indirect)
+                                (let ((callee (if (member op '(:call :return_call))
+                                                  (aref (instance-funcs (act-instance act)) (idx-n arg))
+                                                  (indirect-callee run act (svref arg 0) (svref arg 1)))))
+                                  (if (member op '(:return_call :return_call_indirect))
+                                      (tail-call-extern run act callee)
+                                      (call-extern run callee))))
+                               (otherwise
+                                (funcall (the function (svref handlers id)) run act arg))))
+                     (return))))))
+             (setf (label-view label) nil
+                   (label-pos label) (1+ pos))
+             (when (= (1+ pos) end)
+               (setf (label-rest label) nil)))))

@@ -343,11 +343,12 @@ loop, checking fuel and the next poll before each instruction or span."
                                ;; Include terminal branches during compiled warmup.
                                (and compile-p (eq (label-kind label) :loop)))
                            (run-plan state run act label n))
-                (setf (run-countdown run) (1- n))
-                (unless (if (consp rest)
-                            (dispatch-jump-p run act (car rest))
-                            (compact-jump-p run act rest (label-pos label)))
-                  (advance label)))))))))
+                (if (consp rest)
+                    (progn
+                      (setf (run-countdown run) (1- n))
+                      (unless (dispatch-jump-p run act (car rest))
+                        (advance label)))
+                    (run-packed-arm run act label rest)))))))))
 
 (defun execute (run stop)
   "Run RUN's frames until only STOP of them are left. Owns the frames from STOP

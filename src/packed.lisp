@@ -8,7 +8,9 @@
   (tags (make-array 0 :element-type '(unsigned-byte 16)) :type (simple-array (unsigned-byte 16) (*)))
   (operands #() :type simple-vector))
 
-(defstruct packed-extra op argument label type body else comments trailing else-trailing)
+(defstruct packed-extra op argument label type body else comments trailing else-trailing
+  ;; Inline block signatures are immutable. Indexed signatures stay instance-relative.
+  nparams nresults)
 
 (defclass packed-func (func)
   ((code :initarg :code :reader packed-code)))
@@ -17,6 +19,9 @@
   ((arm :initarg :arm :reader view-arm)
    (position :initarg :position :reader view-position))
   (:documentation "Transient instruction with a stable breakpoint location."))
+
+(defvar *compact-direct*)
+(defconstant +direct+ #x8000)
 
 ;; Filled after registration of the interpreter's handlers.
 (defvar *compact-ids*)
@@ -37,7 +42,10 @@
             for args = (instruction-args node)
             for tag = (gethash op *compact-ids* 0)
             for arg = (first args)
-            do (cond ((null args))
+            for use = (instruction-block-type node)
+            do (when (plusp (sbit *compact-direct* tag))
+                 (incf tag +direct+))
+               (cond ((null args))
                      ((rest args)
                       (incf tag +many-args+)
                       (setf arg (coerce args 'simple-vector)))
@@ -47,14 +55,17 @@
                      (t (incf tag +single-arg+)))
                (when (or (zerop (logand tag #xfff))
                          (member op '(:block :loop :if :try_table))
-                         (instruction-label node) (instruction-block-type node)
+                         (instruction-label node) use
                          (instruction-body node) (instruction-else node)
                          (node-comments node) (node-trailing-comments node)
                          (instruction-else-trailing-comments node))
                  (incf tag +extra+)
                  (setf arg (make-packed-extra
                             :op op :argument arg :label (instruction-label node)
-                            :type (instruction-block-type node)
+                            :type use
+                            :nparams (cond ((not use) 0)
+                                           ((not (type-use-index use)) (length (type-use-params use))))
+                            :nresults (if use (length (type-use-results use)) 0)
                             :body (pack-arm (instruction-body node))
                             :else (pack-arm (instruction-else node))
                             :comments (node-comments node)

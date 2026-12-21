@@ -173,23 +173,26 @@ popped index, checked against USE: its canonical-type a subtype of USE's
     (push-value run (if (zerop c) b a))
     nil))
 
-(defun frame-global (frame node)
-  (aref (instance-globals (act-instance frame)) (idx-n (arg node))))
-
-(defop :global.get (run frame node)
-  (let ((global (frame-global frame node)))
+(defun read-global-operand (run frame index)
+  (let ((global (aref (instance-globals (act-instance frame)) (idx-n index))))
     (push-value run (if (typep global 'lisp-global)
                         (lisp-global-value global)
                         (global-value global)))
     nil))
 
-(defop :global.set (run frame node)
-  (let ((global (frame-global frame node))
+(defun write-global-operand (run frame index)
+  (let ((global (aref (instance-globals (act-instance frame)) (idx-n index)))
         (value (pop-value run)))
     (if (typep global 'lisp-global)
         (setf (lisp-global-value global) value)
         (setf (global-value global) value))
     nil))
+
+(defop :global.get (run frame node)
+  (read-global-operand run frame (arg node)))
+
+(defop :global.set (run frame node)
+  (write-global-operand run frame (arg node)))
 
 (defop :ref.null (run frame node)
   (push-value run :null)

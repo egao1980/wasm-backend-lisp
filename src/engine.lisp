@@ -31,6 +31,10 @@ several threads run the same body. None of this state is part of a snapshot."
   (loop-compilations (atomic-protocol:make-atomic-reference :value 0))
   (loop-runs (atomic-protocol:make-atomic-reference :value 0))
   (inlined-calls (atomic-protocol:make-atomic-reference :value 0))
+  (region-compilations (atomic-protocol:make-atomic-reference :value 0))
+  (region-runs (atomic-protocol:make-atomic-reference :value 0))
+  (region-backedges (atomic-protocol:make-atomic-reference :value 0))
+  (nested-region-runs (atomic-protocol:make-atomic-reference :value 0))
   (loop-iterations (atomic-protocol:make-atomic-reference :value 0)))
 
 (defclass lisp-engine (wasm-engine)
@@ -63,7 +67,9 @@ read them. :execution-tier selects :interpreter (default), :predecoded
   "Fresh plist of diagnostic counts for this Lisp engine. PREDECODED-RUNS
 and COMPILED-RUNS count completed spans. The latter also includes whole
 straight-line bodies and LOOP-RUNS, one per batch with at least one
-complete iteration. LOOP-ITERATIONS counts those iterations. INLINED-CALLS
+complete iteration. REGION-RUNS and COMPILED-RUNS also count partial
+region batches with executed instructions. REGION-BACKEDGES counts taken
+backedges and NESTED-REGION-RUNS counts entries executing child loop code. LOOP-ITERATIONS counts those iterations. INLINED-CALLS
 counts actual inline calls, including nested sites and calls preceding a
 partial exit. COMPILATIONS includes LOOP-COMPILATIONS. CACHED-PLANS and CACHED-COMPILATIONS
 measure current occupancy. Evictions count capacity removals, bypasses count
@@ -91,6 +97,10 @@ declined plan lookups. Other counters are cumulative. All stay zero in the inter
               :loop-compilations (count-of #'tier-state-loop-compilations)
               :loop-runs (count-of #'tier-state-loop-runs)
               :inlined-calls (count-of #'tier-state-inlined-calls)
+              :region-compilations (count-of #'tier-state-region-compilations)
+              :region-runs (count-of #'tier-state-region-runs)
+              :region-backedges (count-of #'tier-state-region-backedges)
+              :nested-region-runs (count-of #'tier-state-nested-region-runs)
               :loop-iterations (count-of #'tier-state-loop-iterations))))))
 
 (defmethod engine-capabilities ((engine lisp-engine))

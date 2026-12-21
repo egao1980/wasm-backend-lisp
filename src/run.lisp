@@ -294,7 +294,8 @@ Only a handler that moved the program counter can suppress ADVANCE."
   "Run RUN's frames until only STOP of them are left. The only interpreter
 loop, checking fuel and the next poll before each instruction or span."
   (declare (type run run) (type fixnum stop))
-  (let ((state (engine-tier-state (run-engine run))))
+  (let* ((state (engine-tier-state (run-engine run)))
+         (compile-p (and state (tier-state-compile-p state))))
     (loop
       (when (<= (run-depth run) stop)
         (return nil))
@@ -315,9 +316,11 @@ loop, checking fuel and the next poll before each instruction or span."
               ;; must fit the entire allowance, including the next poll.
               (unless (and state (label-plan label) (> n 1)
                            (or (cddr rest)
+                               ;; Include terminal branches during compiled warmup.
+                               (and compile-p (eq (label-kind label) :loop))
                                (and (zerop (label-pos label))
                                     (or (eq (label-kind label) :loop)
-                                        (and (tier-state-compile-p state)
+                                        (and compile-p
                                              (eq (label-kind label) :body)
                                              (cdr rest)
                                              (eq (instruction-op (second rest)) :call)))))

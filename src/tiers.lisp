@@ -6,15 +6,13 @@
 ;;; or traps. All use the interpreter's bit-exact float operations.
 
 (defconstant +plan-length+ 256)
-(defconstant +plan-limit+ 128)
 (defconstant +span-length+ 32)
-(defconstant +compilation-limit+ 64)
-
 (defstruct (decoded (:constructor decoded (op handler operand)))
   op handler operand)
 
 (defstruct region
-  ;; Remaining visits, NIL while compiling or declined, then a function or loop unit.
+  ;; A countdown, :BUSY, NIL (declined or retired), a guarded rejection
+  ;; (runnerless loop unit) or a published translation.
   (promotion (atomic-protocol:make-atomic-reference :value 8)))
 
 (defstruct (span (:include region))
@@ -30,7 +28,14 @@
   code loop-p runner cost (max-local -1) memories ifs outer-p
   dependencies (extra-depth 0))
 
-(defstruct plan spans candidate)
+(defstruct resident
+  (score (atomic-protocol:make-atomic-reference :value 1)))
+
+(defstruct (translation (:include resident))
+  region runner)
+
+(defstruct (plan (:include resident))
+  code spans candidate)
 
 (defun decode-op (node)
   "Only nontrapping operations. Each handler takes RUN, ACT and its
@@ -107,17 +112,111 @@ instructions have no entry, so even partial execution resumes precisely."
                 (when (or loop-p (find :call code :key #'instruction-op))
                   (make-candidate :code code :loop-p (not (null loop-p))))))))
       (when (or spans candidate)
-        (make-plan :spans spans :candidate candidate)))))
+        (make-plan :code code :spans spans :candidate candidate)))))
 
-(defun plan-for (state code)
-  "Retain up to +PLAN-LIMIT+ lists for the engine lifetime. Once full,
-existing plans stay usable and misses fall through to the interpreter."
+(defun note-reuse (entry)
+  ;; Approximate under contention. A late hit only touches the old version.
+  (let* ((score (resident-score entry))
+         (n (atomic-protocol:atomic-reference-value score)))
+    (when (< n 31)
+      (atomic-protocol:atomic-reference-compare-and-set score n (1+ n)))))
+
+(defun insertion-slot (cache)
+  "Under the tier lock. Five aging passes erase any inactive score.
+Use the lowest slot to break ties, independently of EQ hashes."
+  (let ((slots (residency-slots cache)))
+    (or (position nil slots)
+        (progn
+          (when (= (incf (residency-pressure cache)) 16)
+            (setf (residency-pressure cache) 0)
+            (loop for entry across slots do
+              (atomic-protocol:atomic-reference-update
+               (resident-score entry) (lambda (n) (ash n -1)))))
+          (loop with best = 32 with index = 0
+                for entry across slots for i from 0
+                for n = (atomic-protocol:atomic-reference-value (resident-score entry))
+                when (< n best) do (setf best n index i)
+                finally (return index))))))
+
+(defun forget-region (state region capacity-p)
+  "Detach any translation from the unit cache and retire the promotion slot."
+  (let* ((slot (region-promotion region))
+         (entry (atomic-protocol:atomic-reference-value slot)))
+    (atomic-protocol:atomic-reference-swap slot nil)
+    (when (translation-p entry)
+      (let ((slots (residency-slots (tier-state-unit-cache state))))
+        (setf (svref slots (position entry slots)) nil))
+      (when capacity-p (incf (tier-state-compilation-evictions state))))))
+
+(defun remove-plan (state plan capacity-p)
+  (remhash (plan-code plan) (tier-state-plans state))
+  (when (plan-candidate plan)
+    (forget-region state (plan-candidate plan) capacity-p))
+  (when (plan-spans plan)
+    (loop for span across (plan-spans plan) when span do
+      (forget-region state span capacity-p)))
+  (when capacity-p (incf (tier-state-plan-evictions state))))
+
+(defun install-plan (state plan)
+  (let* ((cache (tier-state-plan-cache state))
+         (slots (residency-slots cache))
+         (i (insertion-slot cache))
+         (old (svref slots i)))
+    (when old (remove-plan state old t))
+    (setf (svref slots i) plan
+          (gethash (plan-code plan) (tier-state-plans state)) plan)))
+
+(defun install-translation (state region runner)
+  (let* ((cache (tier-state-unit-cache state))
+         (slots (residency-slots cache))
+         (i (insertion-slot cache))
+         (old (svref slots i))
+         (entry (make-translation :region region :runner runner)))
+    (when old
+      (atomic-protocol:atomic-reference-swap (region-promotion (translation-region old)) 8)
+      (incf (tier-state-compilation-evictions state)))
+    (setf (svref slots i) entry)
+    (atomic-protocol:atomic-reference-swap (region-promotion region) entry)))
+
+(defun remember-miss (state code verdict)
+  ;; A first sighting (:SEEN), permanent rejection (NIL) or runnerless
+  ;; dependency guard. History never links back to a resident or an instance.
+  (let ((history (tier-state-history state))
+        (i (tier-state-cursor state)))
+    (setf (svref history i) (cons code verdict)
+          (tier-state-cursor state) (mod (1+ i) (length history)))))
+
+(defun check-admission (state code loop-p)
+  "On reuse return the history entry and its index for unlocked analysis."
   (concurrency-protocol:with-lock ((tier-state-lock state))
-    (let ((plans (tier-state-plans state)))
-      (multiple-value-bind (plan found) (gethash code plans)
-        (cond (found plan)
-              ((< (hash-table-count plans) +plan-limit+)
-               (setf (gethash code plans) (prepare-plan code (tier-state-compile-p state)))))))))
+    (let* ((plan (gethash code (tier-state-plans state)))
+           (history (tier-state-history state))
+           (i (unless plan (position code history :key #'car :test #'eq))))
+      (cond (plan plan)
+            ((and i (cdr (svref history i)))
+             (values nil (svref history i) i))
+            (t
+             (incf (tier-state-plan-bypasses state))
+             (unless i
+               (remember-miss state code :seen)
+               (and loop-p :retry)))))))
+
+(defun finish-admission (state entry index plan verdict)
+  ;; Another thread may already have admitted this body or displaced its
+  ;; history entry. Never overwrite a newer decision based on stale analysis.
+  (concurrency-protocol:with-lock ((tier-state-lock state))
+    (let ((history (tier-state-history state))
+          (code (car entry)))
+      (or (gethash code (tier-state-plans state))
+          (if (and plan (eq entry (svref history index)))
+              (progn
+                (setf (svref history index) nil)
+                (install-plan state plan))
+              (progn
+                (incf (tier-state-plan-bypasses state))
+                (when (eq entry (svref history index))
+                  (setf (svref history index) (cons code verdict)))
+                nil))))))
 
 (defun binary-form (op a b)
   (ecase op
@@ -167,55 +266,111 @@ from the real stack and push surviving outputs using normal stack growth."
          (declare (ignorable locals ,@(mapcar #'first bindings)))
          ,@(loop for value in (reverse stack) collect `(push-value run ,value))))))
 
-(defun promote-region (state region act)
-  "Reserve one attempt per eligible hot region. Compile outside the lock.
-A rejected compilation retains the ordinary path. Never catch Wasm errors."
-  (let* ((unit (when (candidate-p region)
-                 (make-loop-unit :code (candidate-code region)
-                                 :loop-p (candidate-loop-p region))))
-         (form (if unit
-                   (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
-                     (loop-form unit act))
-                   (span-form (span-ops region)))))
-    ;; A declined callee may later be replaced with eligible code. Cache
-    ;; the failed analysis until its dependencies change, without compiling.
-    (when (and unit (not form) (loop-unit-dependencies unit))
-      (atomic-protocol:atomic-reference-swap (region-promotion region) unit))
-    (when (and form
-               (concurrency-protocol:with-lock ((tier-state-lock state))
-                 (when (< (tier-state-attempts state) +compilation-limit+)
-                   (incf (tier-state-attempts state)))))
-      (multiple-value-bind (function warnings failure)
-          (handler-case (cl:compile nil form)
-            (program-error () nil))
-        (declare (ignore warnings))
-        (when (and function (not failure))
-          (atomic-protocol:atomic-reference-update (tier-state-compilations state) #'1+)
-          (when (and unit (loop-unit-loop-p unit))
-            (atomic-protocol:atomic-reference-update (tier-state-loop-compilations state) #'1+))
-          (when unit (setf (loop-unit-runner unit) function))
-          (atomic-protocol:atomic-reference-swap (region-promotion region) (or unit function))
-          (or unit function))))))
+(defun owned-p (state plan)
+  (eq plan (gethash (plan-code plan) (tier-state-plans state))))
 
-(defun generated-runner (state region act)
+(defun reserve-promotion (state plan region fast-p)
+  ;; Eight visits at first. Once the engine has used its initial burst,
+  ;; require another 56 visits per region, even for re-promotions.
+  (concurrency-protocol:with-lock ((tier-state-lock state))
+    (when (owned-p state plan)
+      (if (or (= (tier-state-compiling state) +compilation-limit+)
+              (and fast-p (zerop (tier-state-fast-promotions state))))
+          (progn
+            (atomic-protocol:atomic-reference-swap (region-promotion region) -56)
+            nil)
+          (progn
+            (when fast-p (decf (tier-state-fast-promotions state)))
+            (incf (tier-state-compiling state)))))))
+
+(defun candidate-form (candidate act)
+  (let ((unit (make-loop-unit :code (candidate-code candidate)
+                              :loop-p (candidate-loop-p candidate))))
+    (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
+      (multiple-value-bind (form transient) (loop-form unit act)
+        (values form unit transient)))))
+
+(defun decline-promotion (state plan region unit transient)
+  ;; Keep decoded spans even if the candidate fails. Without spans, move
+  ;; the rejection into bounded history instead of retaining an empty plan.
+  (let ((guard (and unit (loop-unit-dependencies unit) unit)))
+    (cond (transient (atomic-protocol:atomic-reference-swap (region-promotion region) 8))
+          ((plan-spans plan)
+           (atomic-protocol:atomic-reference-swap (region-promotion region) guard))
+          (t
+           (let ((slots (residency-slots (tier-state-plan-cache state))))
+             (setf (svref slots (position plan slots)) nil))
+           (remove-plan state plan nil)
+           (remember-miss state (plan-code plan) guard)))))
+
+(defun promote-region (state plan region act fast-p ticket)
+  "Lower and compile outside the tier lock. If compilation unwinds,
+clear only our own ticket. Retirement permanently ends plan ownership."
+  (when (reserve-promotion state plan region fast-p)
+    (unwind-protect
+         (multiple-value-bind (form unit transient)
+             (if (candidate-p region)
+                 (candidate-form region act)
+                 (span-form (span-ops region)))
+           (multiple-value-bind (function warnings failure)
+               (when form
+                 (handler-case (cl:compile nil form)
+                   (program-error () nil)))
+             (declare (ignore warnings))
+             (let ((runner (when (and function (not failure))
+                             (atomic-protocol:atomic-reference-update
+                              (tier-state-compilations state) #'1+)
+                             (when (and unit (loop-unit-loop-p unit))
+                               (atomic-protocol:atomic-reference-update
+                                (tier-state-loop-compilations state) #'1+))
+                             (when unit (setf (loop-unit-runner unit) function))
+                             (or unit function))))
+               (concurrency-protocol:with-lock ((tier-state-lock state))
+                 (when (and (owned-p state plan)
+                            (eq ticket (atomic-protocol:atomic-reference-value
+                                        (region-promotion region))))
+                   (if runner
+                       (progn (install-translation state region runner) runner)
+                       (progn (decline-promotion state plan region unit transient) nil)))))))
+      (concurrency-protocol:with-lock ((tier-state-lock state))
+        (decf (tier-state-compiling state))
+        (atomic-protocol:atomic-reference-compare-and-set (region-promotion region) ticket 8)))))
+
+(defun invalidate-unit (state candidate unit)
+  ;; Drop only the version whose dependencies failed. The function lock has
+  ;; already been released. Eviction and another compilation can race here.
+  (concurrency-protocol:with-lock ((tier-state-lock state))
+    (let* ((slot (region-promotion candidate))
+           (entry (atomic-protocol:atomic-reference-value slot)))
+      (when (eq unit (if (translation-p entry) (translation-runner entry) entry))
+        (forget-region state candidate nil)
+        (atomic-protocol:atomic-reference-swap slot 8)))))
+
+(defun generated-runner (state plan region act)
   (let* ((slot (region-promotion region))
          (value (atomic-protocol:atomic-reference-value slot)))
-    (cond ((or (functionp value) (loop-unit-p value)) value)
-          ((and value
-                (atomic-protocol:atomic-reference-compare-and-set
-                 slot value (and (> value 1) (1- value)))
-                (= value 1))
-           (promote-region state region act)))))
+    (cond ((translation-p value)
+           (note-reuse value)
+           (translation-runner value))
+          ((loop-unit-p value) value)
+          ((integerp value)
+           (let* ((next (- value (signum value)))
+                  (ticket (and (zerop next) (list :busy))))
+             (when (and (atomic-protocol:atomic-reference-compare-and-set
+                         slot value (or ticket next))
+                        ticket)
+               (promote-region state plan region act (plusp value) ticket)))))))
 
-(defun run-span (state run act label allowance spans)
+(defun run-span (state run act label allowance plan)
   "Consume a complete block or leave all interpreter state untouched.
 The next loop iteration refreshes ISP before any stop or trapping op."
-  (let* ((pos (label-pos label))
+  (let* ((spans (plan-spans plan))
+         (pos (label-pos label))
          (span (and (< pos (length spans)) (svref spans pos))))
     (when (and span (< (span-max-local span) (length (act-locals act)))
                (<= (length (span-ops span)) allowance))
       (let* ((ops (span-ops span))
-             (runner (and (tier-state-compile-p state) (generated-runner state span act))))
+             (runner (and (tier-state-compile-p state) (generated-runner state plan span act))))
         (if runner
             (funcall runner run act)
             (loop for entry across ops do

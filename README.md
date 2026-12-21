@@ -43,7 +43,7 @@ Create a `wasm-backend-lisp:lisp-engine` and use wasm-protocol (nickname `stack-
 
 ## Execution tiers and the REPL
 
-Choose an execution tier when creating the engine. Version 0.12.0 adds whole-loop compilation to the opt-in `:compiled` tier. The default remains `:interpreter`.
+Choose an execution tier when creating the engine. Version 0.13.0 adds guarded direct calls to the opt-in `:compiled` tier. The default remains `:interpreter`.
 
 | Tier | What it does |
 |---|---|
@@ -70,7 +70,13 @@ Prepared code uses the original instruction list as its key. An active frame fin
 
 Generated arithmetic handles local reads and writes, i32 constants, add, subtract, multiply, bitwise AND/OR/XOR and left shift, plus f32/f64 constants, add, subtract and multiply. Float results use the same bit-exact arithmetic as the interpreter.
 
-Whole loops must have an empty signature and a balanced operand stack. They can include `if`/`else`, `i32.eqz`, a backedge (`br 0` or `br_if 0`), a conditional exit to an enclosing block and checked memory32 accesses (`i32.load`, `i32.store`, `i32.load8_u`, `i32.store8`). Calls, memory64 accesses and unsupported control flow keep the ordinary dispatch and numeric group paths. The compiler limits the loop tree to 64 instructions and six nested conditionals.
+Whole loops must have an empty signature and a balanced operand stack. They can include `if`/`else`, `i32.eqz`, a backedge (`br 0` or `br_if 0`), a conditional exit to an enclosing block and checked memory32 accesses (`i32.load`, `i32.store`, `i32.load8_u`, `i32.store8`). Memory64 accesses and unsupported control flow keep the ordinary dispatch and numeric group paths. The compiler limits the loop tree to 64 instructions and six nested conditionals.
+
+Hot loops and straight-line callers can inline small same-instance Wasm helpers that take one or two i32 arguments, use i32 locals and return one i32. Expansion is limited to four call levels and shares the instruction budget across sites. Recursive, indirect, host and cross-instance calls use normal dispatch. The engine checks available call depth and fuel before executing generated code.
+
+For a batch containing calls, the engine checks each target and its nested dependencies under the same per-instance lock used to install new functions. The lock covers the bounded batch and is released before the next poll or debugger stop. A changed target sends execution back to ordinary dispatch before any effects from that batch. A replacement can compile again after warmup. Alternating between instances with different definitions can reduce reuse because a region caches one variant. After the compilation limit, calls still see live edits.
+
+Read `:inlined-calls` from `execution-statistics` to count calls actually executed inline, including nested calls. Compare the counter before and after your workload. See the [running caller and direct-call benchmarks](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#guarded-direct-calls).
 
 Each iteration reserves enough fuel and time before the next poll for the longest path, then charges only the executed path. If the budget is short, normal dispatch handles the next instruction. On a failed bounds check the engine restores the exact instruction, operands, labels and locals for the debugger. Earlier stores remain committed. You can grow memory and retry just the faulting instruction.
 

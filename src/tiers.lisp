@@ -1,9 +1,9 @@
 (in-package #:wasm-backend-lisp)
 
-;;; Plans hold spans and a possible whole loop, keyed by original instruction
-;;; list identity. Redefinition gives new calls a new list. Spans stop before
-;;; memory, control flow or traps. Whole loops have explicit side exits.
-;;; Both use the interpreter's bit-exact float operations.
+;;; Plans hold spans and a possible whole loop or straight-line caller,
+;;; keyed by original instruction list identity. The latter two share the
+;;; lowerer and dependency guards. Spans stop before memory, control flow
+;;; or traps. All use the interpreter's bit-exact float operations.
 
 (defconstant +plan-length+ 256)
 (defconstant +plan-limit+ 128)
@@ -14,7 +14,7 @@
   op handler operand)
 
 (defstruct region
-  ;; Remaining visits, NIL while compiling or declined, then a function.
+  ;; Remaining visits, NIL while compiling or declined, then a function or loop unit.
   (promotion (atomic-protocol:make-atomic-reference :value 8)))
 
 (defstruct (span (:include region))
@@ -22,11 +22,15 @@
 
 (defconstant +loop-length+ 64)
 
-(defstruct (loop-unit (:include region))
-  ;; Only the winner of the promotion CAS fills in the entry guards.
-  code cost (max-local -1) memories ifs outer-p)
+(defstruct (candidate (:include region))
+  code loop-p)
 
-(defstruct plan spans loop)
+(defstruct loop-unit
+  ;; Publish a fresh unit with its guards, never change a running version.
+  code loop-p runner cost (max-local -1) memories ifs outer-p
+  dependencies (extra-depth 0))
+
+(defstruct plan spans candidate)
 
 (defun decode-op (node)
   "Only nontrapping operations. Each handler takes RUN, ACT and its
@@ -97,19 +101,13 @@ instructions have no entry, so even partial execution resumes precisely."
                     (finish pos tail)
                     (setf start (1+ pos))))))
     (let ((spans (and (some #'identity plan) plan))
-          (unit (when (and compile-p (<= 1 size +loop-length+)
-                           (member (instruction-op (nth (1- size) code)) '(:br :br_if))
-                           ;; Calls require a live frame. Keep any spans, but
-                           ;; avoid checking a loop candidate on every return.
-                           (not (find-if (lambda (node)
-                                           (member (instruction-op node)
-                                                   '(:call :call_indirect :call_ref
-                                                     :return_call :return_call_indirect
-                                                     :return_call_ref)))
-                                         code)))
-                  (make-loop-unit :code code))))
-      (when (or spans unit)
-        (make-plan :spans spans :loop unit)))))
+          (candidate
+            (when (and compile-p (<= 1 size +loop-length+))
+              (let ((loop-p (member (instruction-op (nth (1- size) code)) '(:br :br_if))))
+                (when (or loop-p (find :call code :key #'instruction-op))
+                  (make-candidate :code code :loop-p (not (null loop-p))))))))
+      (when (or spans candidate)
+        (make-plan :spans spans :candidate candidate)))))
 
 (defun plan-for (state code)
   "Retain up to +PLAN-LIMIT+ lists for the engine lifetime. Once full,
@@ -172,8 +170,17 @@ from the real stack and push surviving outputs using normal stack growth."
 (defun promote-region (state region act)
   "Reserve one attempt per eligible hot region. Compile outside the lock.
 A rejected compilation retains the ordinary path. Never catch Wasm errors."
-  (let* ((loop-p (loop-unit-p region))
-         (form (if loop-p (loop-form region act) (span-form (span-ops region)))))
+  (let* ((unit (when (candidate-p region)
+                 (make-loop-unit :code (candidate-code region)
+                                 :loop-p (candidate-loop-p region))))
+         (form (if unit
+                   (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
+                     (loop-form unit act))
+                   (span-form (span-ops region)))))
+    ;; A declined callee may later be replaced with eligible code. Cache
+    ;; the failed analysis until its dependencies change, without compiling.
+    (when (and unit (not form) (loop-unit-dependencies unit))
+      (atomic-protocol:atomic-reference-swap (region-promotion region) unit))
     (when (and form
                (concurrency-protocol:with-lock ((tier-state-lock state))
                  (when (< (tier-state-attempts state) +compilation-limit+)
@@ -184,15 +191,16 @@ A rejected compilation retains the ordinary path. Never catch Wasm errors."
         (declare (ignore warnings))
         (when (and function (not failure))
           (atomic-protocol:atomic-reference-update (tier-state-compilations state) #'1+)
-          (when loop-p
+          (when (and unit (loop-unit-loop-p unit))
             (atomic-protocol:atomic-reference-update (tier-state-loop-compilations state) #'1+))
-          (atomic-protocol:atomic-reference-swap (region-promotion region) function)
-          function)))))
+          (when unit (setf (loop-unit-runner unit) function))
+          (atomic-protocol:atomic-reference-swap (region-promotion region) (or unit function))
+          (or unit function))))))
 
 (defun generated-runner (state region act)
   (let* ((slot (region-promotion region))
          (value (atomic-protocol:atomic-reference-value slot)))
-    (cond ((functionp value) value)
+    (cond ((or (functionp value) (loop-unit-p value)) value)
           ((and value
                 (atomic-protocol:atomic-reference-compare-and-set
                  slot value (and (> value 1) (1- value)))

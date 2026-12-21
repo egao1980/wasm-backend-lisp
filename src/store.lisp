@@ -23,6 +23,8 @@
 
 (defclass lisp-instance (wasm-instance)
   ((funcs :initform (space-vector) :reader instance-funcs)
+   (function-lock :initform (concurrency-protocol:make-lock)
+                  :reader instance-function-lock)
    (tables :initform (space-vector) :reader instance-tables)
    (memories :initform (space-vector) :reader instance-memories)
    (globals :initform (space-vector) :reader instance-globals)

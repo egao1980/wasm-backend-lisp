@@ -84,14 +84,25 @@ run; the step restarts set the run's step mode."
           ((eq (car step) :over) (<= top (cdr step)))
           (t (< top (cdr step))))))
 
-(defun breakpoint-at (breakpoints act label node)
-  "The breakpoint of BREAKPOINTS before NODE (LABEL's current one) of ACT, or NIL."
+(defun same-instruction-p (a b)
+  (or (eq a b)
+      (and (typep a 'packed-view) (typep b 'packed-view)
+           (eq (view-arm a) (view-arm b))
+           (= (view-position a) (view-position b)))))
+
+(defun breakpoint-at (breakpoints act label)
+  "The breakpoint of BREAKPOINTS at LABEL of ACT, or NIL."
   (let ((cell (act-cell act)))
     (find-if (lambda (bp)
                (and (eq cell (breakpoint-function bp))
                     (let ((target (breakpoint-instruction bp)))
                       (if target
-                          (eq target node)
+                          (if (and (typep target 'packed-view)
+                                   (packed-arm-p (label-rest label)))
+                              (and (eq (view-arm target) (label-rest label))
+                                   (= (view-position target) (label-pos label))
+                                   (setf (label-view label) target))
+                              (same-instruction-p target (current-instruction act)))
                           (and (eq (label-kind label) :body)
                                (zerop (label-pos label))
                                (not (act-eval-p act)))))))
@@ -102,8 +113,8 @@ run; the step restarts set the run's step mode."
     (when (and reserve (<= reserve 0))
       (trap 'wasm-fuel-exhausted))))
 
-(defun attend (run act label node)
-  "The slow path before NODE, when the countdown ran out: an interrupt, fuel, a
+(defun attend (run act label)
+  "The slow path before the next instruction, when the countdown ran out: an interrupt, fuel, a
 breakpoint or a step stop, then the countdown reloaded: 1 while stepping or
 while the engine has breakpoints, else up to +CHUNK+ (bounded by the fuel)."
   (let ((call (run-call run)))
@@ -114,13 +125,13 @@ while the engine has breakpoints, else up to +CHUNK+ (bounded by the fuel)."
                                          :instance (act-instance act)
                                          :field (act-func act)
                                          :index (cell-idx (act-cell act))
-                                         :instruction node
+                                         :instruction (current-instruction act)
                                          :path (label-path (act-labels act)))))
     (rearm run)
     (check-fuel run)
     (let* ((breakpoints (atomic-protocol:atomic-reference-value
                          (engine-breakpoint-list (run-engine run))))
-           (bp (and breakpoints (breakpoint-at breakpoints act label node))))
+           (bp (and breakpoints (breakpoint-at breakpoints act label))))
       (when (or bp (step-due-p run))
         (stop-in-place run (if bp
                                (make-condition 'wasm-breakpoint-reached :call call :breakpoint bp)
@@ -159,7 +170,7 @@ while the engine has breakpoints, else up to +CHUNK+ (bounded by the fuel)."
 
 (defun body-has-node-p (instructions node)
   (dolist (x instructions nil)
-    (when (or (eq x node)
+    (when (or (same-instruction-p x node)
               (body-has-node-p (instruction-body x) node)
               (body-has-node-p (instruction-else x) node))
       (return t))))

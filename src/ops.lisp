@@ -229,9 +229,8 @@ popped index, checked against USE: its canonical-type a subtype of USE's
 (defun load-handler (width kind signed)
   ;; Specialize the common little-endian widths once at registration.
   (macrolet ((handler (bytes)
-               `(lambda (run frame node)
-                  (let* ((memarg (arg node))
-                         (memory (frame-memory frame (memarg-memory memarg)))
+               `(lambda (run frame memarg)
+                  (let* ((memory (frame-memory frame (memarg-memory memarg)))
                          (data (lisp-memory-data memory))
                          (ea (effective-address data memarg (pop-value run) ,bytes
                                                 (lisp-memory-address-bits memory))))
@@ -249,9 +248,8 @@ popped index, checked against USE: its canonical-type a subtype of USE's
       (8 (handler 8)))))
 
 (defun store-handler (width)
-  (lambda (run frame node)
-    (let* ((memarg (arg node))
-           (value (pop-value run))
+  (lambda (run frame memarg)
+    (let* ((value (pop-value run))
            (bits (if (wasm-float-p value) (wasm-float-bits value) value))
            (memory (frame-memory frame (memarg-memory memarg)))
            (data (lisp-memory-data memory))
@@ -262,6 +260,14 @@ popped index, checked against USE: its canonical-type a subtype of USE's
         (setf (aref data (+ ea k)) (ldb (byte 8 (* 8 k)) bits)))
       nil)))
 
+(defparameter *memory-kernels* (make-hash-table :test 'eq))
+
+(defun register-memory-kernel (op kernel)
+  "One checked implementation for both raw memory arguments and nodes."
+  (setf (gethash op *memory-kernels*) kernel
+        (gethash op *ops*) (lambda (run frame node)
+                             (funcall kernel run frame (arg node)))))
+
 (loop for (op width kind signed) in '((:i32.load 4 :i32 t) (:i64.load 8 :i64 t)
                                       (:f32.load 4 :f32 nil) (:f64.load 8 :f64 nil)
                                       (:i32.load8_s 1 :i32 t) (:i32.load8_u 1 :i32 nil)
@@ -269,12 +275,12 @@ popped index, checked against USE: its canonical-type a subtype of USE's
                                       (:i64.load8_s 1 :i64 t) (:i64.load8_u 1 :i64 nil)
                                       (:i64.load16_s 2 :i64 t) (:i64.load16_u 2 :i64 nil)
                                       (:i64.load32_s 4 :i64 t) (:i64.load32_u 4 :i64 nil))
-      do (setf (gethash op *ops*) (load-handler width kind signed)))
+      do (register-memory-kernel op (load-handler width kind signed)))
 
 (loop for (op width) in '((:i32.store 4) (:i64.store 8) (:f32.store 4) (:f64.store 8)
                           (:i32.store8 1) (:i32.store16 2)
                           (:i64.store8 1) (:i64.store16 2) (:i64.store32 4))
-      do (setf (gethash op *ops*) (store-handler width)))
+      do (register-memory-kernel op (store-handler width)))
 
 (defop :memory.size (run frame node)
   (push-value run (memory-size (frame-memory frame (arg node))))

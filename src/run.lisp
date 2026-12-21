@@ -18,13 +18,13 @@
 :JUMP when it moved the position itself, else the loop goes past the node.")
 
 (defstruct (label (:constructor make-label (kind code height arity &aux (rest code))))
-  "An open block: KIND :body :block :loop :if or :else, CODE its instruction list,
-REST the tail at POS, HEIGHT the operand height a branch keeps, ARITY the values
+  "An open block: KIND :body :block :loop :if or :else, CODE its instruction list or packed arm,
+REST the tail at POS or the packed arm until exhausted, HEIGHT the operand height a branch keeps, ARITY the values
 a branch carries. CATCHES: a try_table's catch clauses (a try_table is a :block
 with them), else NIL. PLAN: :UNKNOWN until the first lookup, then a plan for CODE,
 NIL to bypass, or :RETRY to try admission again at the next loop header."
   kind code rest (pos 0 :type fixnum) (height 0 :type fixnum) (arity 0 :type fixnum)
-  (catches nil)
+  (view nil) (catches nil)
   (plan :unknown))
 
 (defstruct (activation (:conc-name act-)
@@ -55,6 +55,7 @@ CALL: the lisp-call of this run."
   engine call max-depth reserve
   (countdown 0 :type fixnum)
   (isp 0 :type fixnum)
+  (compact-dispatches 0 :type unsigned-byte)
   (step nil)
   (owners '())
   (frames (make-array 8 :initial-element nil) :type simple-vector)
@@ -96,8 +97,13 @@ CALL: the lisp-call of this run."
   (svref (run-frames run) (1- (run-depth run))))
 
 (defun advance (label)
-  (setf (label-rest label) (cdr (label-rest label)))
-  (incf (label-pos label)))
+  (let ((rest (label-rest label)) (next (incf (label-pos label))))
+    (if (consp rest)
+        (setf (label-rest label) (cdr rest))
+        (progn
+          (setf (label-view label) nil)
+          (when (= next (length (packed-arm-tags rest)))
+            (setf (label-rest label) nil))))))
 
 ;;; Traps
 
@@ -108,6 +114,18 @@ CALL: the lisp-call of this run."
                                (list :else (label-pos label))
                                (list (label-pos label))))))
 
+(defun current-instruction (act)
+  "Materialize only at an observation point. Preserve the original node
+identity on ordinary inputs and reuse a compact view throughout a stop."
+  (let* ((labels (act-labels act)) (label (first labels)) (rest (label-rest label)))
+    (if (packed-arm-p rest)
+        (or (label-view label)
+            (setf (label-view label)
+                  (if (typep (act-func act) 'packed-func)
+                      (unpack-position rest (label-pos label))
+                      (path-instruction (act-func act) (label-path labels)))))
+        (car rest))))
+
 (defun trap (class &rest initargs)
   "Signal the trap CLASS at the current instruction of the running call, with
 every frame in place and the instruction's operands back on the stack (handlers
@@ -117,7 +135,7 @@ exhausted, interrupted); the frame restarts come from the outermost call."
   (let* ((run *run*)
          (act (top-act run))
          (labels (act-labels act))
-         (node (car (label-rest (first labels))))
+         (node (current-instruction act))
          (tag (cdr (first (run-owners run)))))
     (setf (run-sp run) (run-isp run))
     (signal-trap run act node tag
@@ -158,6 +176,7 @@ exhausted, interrupted); the frame restarts come from the outermost call."
   "Retire the innermost labels up to, but excluding, the tail REMAINING."
   (loop for link = (act-labels act) until (eq link remaining)
         do (setf (label-plan (car link)) :unknown
+                 (label-view (car link)) nil
                  (act-labels act) (cdr link)
                  (cdr link) *free-labels*
                  *free-labels* link)))
@@ -183,7 +202,8 @@ the callee."
                                             :index (cell-idx cell))
           (trap 'wasm-call-stack-exhausted)))
     (let* ((np (cell-nparams cell))
-           (template (cell-locals cell))
+           (entry (current-compact-entry cell))
+           (template (if entry (compact-entry-locals entry) (cell-locals cell)))
            (size (+ np (length template)))
            (spare *spare-act*)
            (locals (if (and spare (= size (length (act-locals spare))))
@@ -191,9 +211,10 @@ the callee."
                        (make-array size)))
            (sp (run-sp run))
            (argstart (- sp np))
-           (func (cell-func cell))
+           (func (if entry (compact-entry-func entry) (cell-func cell)))
            (nresults (cell-nresults cell))
-           (body (open-label :body (func-body func) argstart nresults nil)))
+           (code (if entry (compact-entry-code entry) (func-body func)))
+           (body (open-label :body code argstart nresults nil)))
       (setf *spare-act* nil)
       (case np
         (0)
@@ -246,7 +267,8 @@ goes past its call."
       (:loop
        (close-labels act labels)
        (setf (label-rest target) (label-code target)
-             (label-pos target) 0))
+             (label-pos target) 0
+             (label-view target) nil))
       (:body
        (pop-act run act))
       (t
@@ -304,24 +326,27 @@ loop, checking fuel and the next poll before each instruction or span."
              (rest (label-rest label)))
         (if (null rest)
             (end-label run act label)
-            (let ((node (car rest))
-                  (n (run-countdown run)))
+            (let ((n (run-countdown run)))
               (declare (type fixnum n))
               (setf (run-isp run) (run-sp run))
               (when (<= n 0)
-                (attend run act label node)
+                (attend run act label)
                 (setf n (run-countdown run)
                       (run-isp run) (run-sp run)))
               ;; ATTEND issues one instruction at a time for stops. A block
               ;; must fit the entire allowance, including the next poll.
               (unless (and state (label-plan label) (> n 1)
+                           ;; A transient expansion must never become a plan key.
+                           (not (typep (act-func act) 'packed-func))
                            (or (zerop (label-pos label))
                                (cddr rest)
                                ;; Include terminal branches during compiled warmup.
                                (and compile-p (eq (label-kind label) :loop)))
                            (run-plan state run act label n))
                 (setf (run-countdown run) (1- n))
-                (unless (dispatch-jump-p run act node)
+                (unless (if (consp rest)
+                            (dispatch-jump-p run act (car rest))
+                            (compact-jump-p run act rest (label-pos label)))
                   (advance label)))))))))
 
 (defun execute (run stop)

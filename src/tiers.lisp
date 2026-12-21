@@ -45,6 +45,7 @@
   dependencies (extra-depth 0) region-p exits)
 
 (defstruct resident
+  index
   (score (atomic-protocol:make-atomic-reference :value 1)))
 
 (defstruct (translation (:include resident))
@@ -190,22 +191,50 @@ instructions have no entry, so even partial execution resumes precisely."
     (when (< n 31)
       (atomic-protocol:atomic-reference-compare-and-set score n (1+ n)))))
 
-(defun insertion-slot (cache age-every)
-  "Under the tier lock. Five aging passes erase any inactive score.
-Use the lowest slot to break ties, independently of EQ hashes."
-  (let ((slots (residency-slots cache)))
-    (or (position nil slots)
+(defun sample-victim (cache probes)
+  ;; Full cache. Rotate ties and decay only the sampled scores. A concurrent
+  ;; hit may win against decay, but never induces a retry under the lock.
+  (let ((slots (residency-slots cache))
+        (i (residency-cursor cache))
+        (least 32)
+        victim)
+    (dotimes (j probes)
+      (let* ((entry (svref slots i))
+             (score (resident-score entry))
+             (n (atomic-protocol:atomic-reference-value score)))
+        (when (< n least) (setf least n victim entry))
+        (atomic-protocol:atomic-reference-compare-and-set score n (ash n -1))
+        (setf i (mod (1+ i) (length slots)))))
+    (setf (residency-cursor cache) i)
+    victim))
+
+(defun install-resident (state cache entry sample-size)
+  "Under the tier lock, consume a free slot or replace one sampled victim."
+  (let* ((slots (residency-slots cache))
+         (free (residency-free cache))
+         (probes (if free 1 sample-size))
+         (old (unless free (sample-victim cache probes)))
+         (index (or free (resident-index old))))
+    (if free
         (progn
-          (when (= (incf (residency-pressure cache)) age-every)
-            (setf (residency-pressure cache) 0)
-            (loop for entry across slots do
-              (atomic-protocol:atomic-reference-update
-               (resident-score entry) (lambda (n) (ash n -1)))))
-          (loop with best = 32 with index = 0
-                for entry across slots for i from 0
-                for n = (atomic-protocol:atomic-reference-value (resident-score entry))
-                when (< n best) do (setf best n index i)
-                finally (return index))))))
+          (setf (residency-free cache) (svref slots free))
+          (incf (residency-count cache)))
+        (setf (resident-index old) nil))
+    (setf (resident-index entry) index
+          (svref slots index) entry)
+    (incf (tier-state-replacement-decisions state))
+    (incf (tier-state-replacement-probes state) probes)
+    (setf (tier-state-max-replacement-probes state)
+          (max probes (tier-state-max-replacement-probes state)))
+    old))
+
+(defun release-resident (cache entry)
+  ;; Independent removal only. A displaced slot is already in use.
+  (let ((index (resident-index entry)))
+    (setf (svref (residency-slots cache) index) (residency-free cache)
+          (residency-free cache) index
+          (resident-index entry) nil)
+    (decf (residency-count cache))))
 
 (defun forget-region (state region capacity-p)
   "Detach any translation from the unit cache and retire the promotion slot."
@@ -213,8 +242,7 @@ Use the lowest slot to break ties, independently of EQ hashes."
          (entry (atomic-protocol:atomic-reference-value slot)))
     (atomic-protocol:atomic-reference-swap slot nil)
     (when (translation-p entry)
-      (let ((slots (residency-slots (tier-state-unit-cache state))))
-        (setf (svref slots (position entry slots)) nil))
+      (release-resident (tier-state-unit-cache state) entry)
       (when capacity-p (incf (tier-state-compilation-evictions state))))))
 
 (defun publish-decision (entry decision)
@@ -227,7 +255,6 @@ Use the lowest slot to break ties, independently of EQ hashes."
     (setf (plan-entry-decision entry) decision)))
 
 (defun remove-plan (state plan capacity-p &optional (decision :retired))
-  (decf (tier-state-plan-count state))
   (when (plan-candidate plan)
     (forget-region state (plan-candidate plan) capacity-p))
   (when (plan-spans plan)
@@ -237,28 +264,17 @@ Use the lowest slot to break ties, independently of EQ hashes."
   (publish-decision (plan-owner plan) decision))
 
 (defun install-plan (state plan)
-  (let* ((cache (tier-state-plan-cache state))
-         (slots (residency-slots cache))
-         ;; Many short-lived blocks can be admitted by a single request.
-         (i (insertion-slot cache 64))
-         (old (svref slots i)))
+  (let ((old (install-resident state (tier-state-plan-cache state) plan 3)))
     (when old (remove-plan state old t))
-    (setf (svref slots i) plan)
-    (incf (tier-state-plan-count state))
     (publish-decision (plan-owner plan) plan)))
 
 (defun install-translation (state region runner)
-  (let* ((cache (tier-state-unit-cache state))
-         (slots (residency-slots cache))
-         ;; A compiled newcomer already demonstrated sustained execution.
-         ;; Let it compete with saturated slots from an earlier phase.
-         (i (insertion-slot cache 4))
-         (old (svref slots i))
-         (entry (make-translation :region region :runner runner)))
+  ;; Age units faster than plans to let a later hot phase displace old code.
+  (let* ((entry (make-translation :region region :runner runner))
+         (old (install-resident state (tier-state-unit-cache state) entry 7)))
     (when old
       (atomic-protocol:atomic-reference-swap (region-promotion (translation-region old)) 8)
       (incf (tier-state-compilation-evictions state)))
-    (setf (svref slots i) entry)
     (atomic-protocol:atomic-reference-swap (region-promotion region) entry)))
 
 (defun find-plan-entry (stripe context code)
@@ -293,7 +309,7 @@ Use the lowest slot to break ties, independently of EQ hashes."
                 (let* ((tables (plan-stripe-tables stripe))
                        (entry (make-plan-entry
                                :code code :stripe stripe :context context
-                               :wait (if (= (tier-state-plan-count state) +plan-limit+) 8 0))))
+                               :wait (if (null (residency-free (tier-state-plan-cache state))) 8 0))))
                   (unless old (incf (tier-state-index-count state)))
                   (concurrency-protocol:with-lock ((plan-stripe-lock stripe))
                     (let ((table (or (gethash context tables)
@@ -462,8 +478,7 @@ from the real stack and push surviving outputs using normal stack growth."
           ((plan-spans plan)
            (atomic-protocol:atomic-reference-swap (region-promotion region) guard))
           (t
-           (let ((slots (residency-slots (tier-state-plan-cache state))))
-             (setf (svref slots (position plan slots)) nil))
+           (release-resident (tier-state-plan-cache state) plan)
            (remove-plan state plan nil (and guard (loop-unit-dependencies guard)))))))
 
 (defun region-key (form unit act)

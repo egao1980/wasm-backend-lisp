@@ -98,7 +98,15 @@ instructions have no entry, so even partial execution resumes precisely."
                     (setf start (1+ pos))))))
     (let ((spans (and (some #'identity plan) plan))
           (unit (when (and compile-p (<= 1 size +loop-length+)
-                           (member (instruction-op (nth (1- size) code)) '(:br :br_if)))
+                           (member (instruction-op (nth (1- size) code)) '(:br :br_if))
+                           ;; Calls require a live frame. Keep any spans, but
+                           ;; avoid checking a loop candidate on every return.
+                           (not (find-if (lambda (node)
+                                           (member (instruction-op node)
+                                                   '(:call :call_indirect :call_ref
+                                                     :return_call :return_call_indirect
+                                                     :return_call_ref)))
+                                         code)))
                   (make-loop-unit :code code))))
       (when (or spans unit)
         (make-plan :spans spans :loop unit)))))

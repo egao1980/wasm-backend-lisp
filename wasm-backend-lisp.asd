@@ -26,7 +26,7 @@
   :in-order-to ((test-op (test-op "wasm-backend-lisp/tests"))))
 
 (defsystem "wasm-backend-lisp/tests"
-  :depends-on ("wasm-backend-lisp" "wasm-protocol/conformance" "rove" "concurrency-protocol" "process-backend-uiop")
+  :depends-on ("wasm-backend-lisp" "wasm-protocol/conformance" (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2") "concurrency-protocol" "process-backend-uiop")
   :pathname "tests"
   :serial t
   :components ((:file "package")

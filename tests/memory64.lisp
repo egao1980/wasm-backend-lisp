@@ -89,6 +89,9 @@
 
 (defparameter *memory64-node-script*
   "const fs = require('fs');
+// Independent empty table64 and memory64. Never probe the snapshot itself.
+const probe = new Uint8Array([0,97,115,109,1,0,0,0,4,4,1,112,4,0,5,3,1,4,0]);
+if (!WebAssembly.validate(probe)) process.exit(77);
 WebAssembly.instantiate(fs.readFileSync(process.argv[1])).then(({instance}) => {
   const e = instance.exports;
   console.log([e.size(), e.ld(70000n), e['ld-a'](5), e.via(1n)].join(' '));
@@ -100,9 +103,12 @@ WebAssembly.instantiate(fs.readFileSync(process.argv[1])).then(({instance}) => {
       (ok (stringp file) (format nil "saved: ~A" file))
       (when (stringp file)
         (multiple-value-bind (code out err) (run-program (list node "-e" *memory64-node-script* file))
-          (ok (eql 0 code) (format nil "node exits 0 (~A)" err))
-          (ok (equal '("2" "42" "7" "9") (output-words out))
-              (format nil "node sees the session's state: ~S" out)))))))
+          (if (eql 77 code)
+              (skip "Node lacks table64 or memory64 support")
+              (progn
+                (ok (eql 0 code) (format nil "node exits 0 (~A)" err))
+                (ok (equal '("2" "42" "7" "9") (output-words out))
+                    (format nil "node sees the session's state: ~S" out)))))))))
 
 (defparameter *memory64-wasmtime-script*
   "import sys, wasmtime

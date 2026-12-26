@@ -73,6 +73,38 @@
                                                   "z" '())))
           "the engine runs on"))))
 
+(deftest on-start-hands-over-the-call
+  (let* ((e (engine))
+         (calls '())
+         (i nil)
+         (back (make-host-function '(() ())
+                                   (lambda ()
+                                     (invoke i "one" '() :on-start (lambda (c) (push c calls)))
+                                     (values)))))
+    (setf i (inst "(module
+                     (import `env` `back` (func $back))
+                     (func (export `one`) (result i32) (i32.const 1))
+                     (func (export `out`) (call $back)))"
+                  :engine e :imports `(("env" . (("back" . ,back))))))
+    (flet ((note-call (c) (push (list c (engine-calls e) (call-depth c)) calls)))
+      (ok (equal '(1) (invoke i "one" '() :on-start #'note-call)))
+      (destructuring-bind (call running depth) (first calls)
+        (ok (equal (list call) running) "the new call is listed")
+        (ok (eql 0 depth) "before the first instruction")
+        (ok (null (interrupt-call call)) "finished by now"))
+      (testing "an interrupt from ON-START stops exactly this call"
+        (ok (typep (value-or-condition
+                    (invoke (inst *spin-wat* :engine e) "spin" '() :fuel *spin-fuel* :on-start #'interrupt-call))
+                   'wasm-interrupted)))
+      (setf calls '())
+      (invoke i "out" '() :on-start (lambda (c) (push c calls)))
+      (ok (and (= 2 (length calls)) (eq (first calls) (second calls)))
+          "a call from a host function joins the running call")
+      (setf calls '())
+      (handler-bind ((wasm-stepped #'continue))
+        (invoke i "one" '() :step t :on-start #'note-call))
+      (ok (= 1 (length calls)) "with :step"))))
+
 (deftest interrupt-then-step-and-return
   (let* ((e (engine))
          (i (inst *spin-wat* :engine e))

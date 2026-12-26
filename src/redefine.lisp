@@ -8,14 +8,8 @@
 ;;; exports, then segments replaced and the active ones applied in field order.
 
 (defun old-index (module old kind)
-  "The index of the field OLD of MODULE in the KIND index space (imports first)."
-  (+ (count kind (module-imports module) :key #'import-kind)
-     (position old (ecase kind
-                     (:func (module-funcs module))
-                     (:global (module-globals module))
-                     (:memory (module-memories module))
-                     (:table (module-tables module))
-                     (:tag (module-tags module))))))
+  "The index of the field OLD of MODULE in the KIND index space."
+  (position old (module-index-space module kind)))
 
 (defun refuse-below-size (instance module replaces)
   (loop for (new . old) in replaces

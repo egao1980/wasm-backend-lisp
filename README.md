@@ -345,7 +345,7 @@ The engine API is [wasm-protocol](https://github.com/egao1980/wasm-protocol#refe
 | Capabilities | `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
 | Restarts at a stop | `retry-instruction`, `use-value`, `restart-frame`, `return-from-frame`; also `continue` and `step-into` / `step-over` / `step-out` at a step or breakpoint. |
 | Stack | Its own frame stack: WebAssembly calls do not grow the Lisp stack. |
-| Threads | `call-frames` of a stopped call can be read from any thread; `interrupt-call` stops a call from another one. |
+| Threads | `call-frames` of a stopped call can be read from any thread; `interrupt-call` stops a call from another one. `invoke … :on-start` gives you that call before its first instruction. |
 
 ## Tests
 

@@ -5,15 +5,6 @@
 
 ;;; Traps
 
-(defun convert-values (values types)
-  "VALUES (a list of Lisp values) as wasm values of TYPES, or wasm-value-error."
-  (unless (and (listp values) (= (length values) (length types)))
-    (error 'wasm-value-error
-           :value values
-           :message (format nil "arity mismatch: ~D value~:P, expected ~D"
-                            (if (listp values) (length values) 0) (length types))))
-  (mapcar #'to-wasm-value values types))
-
 (defun use-value-action (run act node values)
   "The :use-value action for VALUES at NODE of ACT: the operand count NODE takes
 and VALUES converted against its results (both from the protocol's typing).
@@ -23,7 +14,7 @@ Signals wasm-value-error here, in the handler's extent, when they do not fit."
         (type-instructions (list node)
                            :module (instance-module (act-instance act))
                            :locals (frame-local-types (act-frame (run-call run) act index)))
-      (list :use-value (length params) (convert-values values results)))))
+      (list :use-value (length params) (to-wasm-values values results)))))
 
 (defun signal-trap (run act node tag condition)
   "Signal the trap CONDITION at NODE of ACT with its restarts; they throw an

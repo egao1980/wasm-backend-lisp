@@ -135,7 +135,7 @@ throw caught below a host function (:catch)."
 
 ;;; Calls from Lisp
 
-(defun call-in-new-run (engine cell args fuel max-depth step)
+(defun call-in-new-run (engine cell args fuel max-depth step on-start)
   (let* ((run (make-run engine
                         (or fuel (engine-fuel engine))
                         (or max-depth (engine-max-depth engine))))
@@ -150,6 +150,7 @@ throw caught below a host function (:catch)."
                (*current-call* call)
                (*free-labels* nil)
                (*spare-acts* nil))
+           (when on-start (funcall on-start call))
            (with-frame-restarts (run)
              (call-in-run run cell args)))
       (when (plusp (run-compact-dispatches run))
@@ -160,21 +161,23 @@ throw caught below a host function (:catch)."
       (atomic-protocol:atomic-reference-update
        calls (lambda (list) (remove call list :test #'eq :count 1))))))
 
-(defmethod call-function ((cell lisp-function) args &key fuel max-depth)
+(defmethod call-function ((cell lisp-function) args &key fuel max-depth on-start)
   "Call CELL. On a thread already running a call of the same engine, the call joins
 it (its depth and fuel; FUEL and MAX-DEPTH ignored); else a new call starts."
   (let ((engine (instance-engine (cell-instance cell)))
         (run *run*))
-    (if (and run (eq (run-engine run) engine))
-        (call-in-run run cell args)
-        (call-in-new-run engine cell args fuel max-depth nil))))
+    (cond ((and run (eq (run-engine run) engine))
+           (when on-start (funcall on-start (run-call run)))
+           (call-in-run run cell args))
+          (t (call-in-new-run engine cell args fuel max-depth nil on-start)))))
 
-(defmethod step-call ((cell lisp-function) args &key fuel max-depth)
+(defmethod step-call ((cell lisp-function) args &key fuel max-depth on-start)
   "Call CELL stopping with wasm-stepped before its first instruction."
   (let ((engine (instance-engine (cell-instance cell)))
         (run *run*))
-    (if (and run (eq (run-engine run) engine))
-        (progn (setf (run-step run) :into)
-               (rearm run)
-               (call-in-run run cell args))
-        (call-in-new-run engine cell args fuel max-depth :into))))
+    (cond ((and run (eq (run-engine run) engine))
+           (when on-start (funcall on-start (run-call run)))
+           (setf (run-step run) :into)
+           (rearm run)
+           (call-in-run run cell args))
+          (t (call-in-new-run engine cell args fuel max-depth :into on-start)))))

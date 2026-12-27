@@ -55,7 +55,7 @@ CALL: the lisp-call of this run."
   engine call max-depth reserve
   (countdown 0 :type fixnum)
   (isp 0 :type fixnum)
-  (compact-dispatches 0 :type unsigned-byte)
+  (compact-dispatches 0 :type fixnum)
   (step nil)
   (owners '())
   (frames (make-array 8 :initial-element nil) :type simple-vector)
@@ -160,6 +160,8 @@ exhausted, interrupted); the frame restarts come from the outermost call."
   "Bound to NIL for each outermost call. Lazily hold up to two retired
 activations per size for functions with fewer than 64 slots and one
 shared bucket for larger functions.")
+
+(declaim (inline open-label))
 
 (defun open-label (kind code height arity outer)
   "Link a fresh or fully reset label onto OUTER."

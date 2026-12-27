@@ -277,6 +277,50 @@
                              (signed (floor (mod a modulus) scale)))
                        (invoke app "shift" (list a b))))))))))
 
+(deftest compact-spans-match-the-interpreter
+  ;; Nested blocks and runs of i32 operations take shortcuts in the compact
+  ;; tier. Results, fuel and the place of every fuel stop stay the same.
+  (let* ((module (read-wasm
+                  (write-wasm
+                   (read-wat "(module
+ (func (export \"ints\") (param i32 i32) (result i32 i32 i32 i32 i32 i32 i32 i32
+                                               i32 i32 i32 i32 i32 i32 i32 i32 i32)
+  local.get 0 local.get 1 i32.add   local.get 0 local.get 1 i32.sub
+  local.get 0 local.get 1 i32.and   local.get 0 local.get 1 i32.or
+  local.get 0 local.get 1 i32.shl   local.get 0 local.get 1 i32.shr_u
+  local.get 0 local.get 1 i32.eq    local.get 0 local.get 1 i32.ne
+  local.get 0 local.get 1 i32.lt_s  local.get 0 local.get 1 i32.gt_s
+  local.get 0 local.get 1 i32.le_s  local.get 0 local.get 1 i32.ge_s
+  local.get 0 local.get 1 i32.lt_u  local.get 0 local.get 1 i32.gt_u
+  local.get 0 local.get 1 i32.le_u  local.get 0 local.get 1 i32.ge_u
+  local.get 0 i32.eqz)
+ (func (export \"switch\") (param i32) (result i32) (local i32)
+  loop
+   block block block (result i32) block block
+    local.get 0 br_table 0 1 3 4
+   end local.get 1 i32.const 1 i32.add local.set 1 end
+   local.get 1 i32.const 10 i32.add end
+   local.tee 1 drop end local.get 1 i32.const 100 i32.add local.set 1 end
+   local.get 0 i32.const 1 i32.sub local.tee 0 i32.const 0 i32.ge_s br_if 0
+  end
+  local.get 1))"))
+                  :compact t))
+         (ref (instantiate (make-instance 'lisp-engine :execution-tier :interpreter) module))
+         (app (instantiate (make-instance 'lisp-engine :execution-tier :compact)
+                           (wasm-backend-lisp:compact-module module)))
+         (edges '(0 1 -1 31 32 33 255 65536 2147483647 -2147483648 -2147483647)))
+    (ok (loop for a in edges
+              always (loop for b in edges
+                           always (equal (invoke ref "ints" (list a b))
+                                         (invoke app "ints" (list a b))))))
+    (flet ((outcome (i n fuel)
+             (handler-case (invoke i "switch" (list n) :fuel fuel)
+               (wasm-fuel-exhausted (c) (list :stop (wasm-trap-path c))))))
+      (dolist (n '(0 1 2 3 5))
+        (let ((all (loop for fuel from 0 to 150 collect (outcome ref n fuel))))
+          (ok (integerp (first (car (last all)))) "the last fuel is enough")
+          (ok (equal all (loop for fuel from 0 to 150 collect (outcome app n fuel)))))))))
+
 (deftest reused-frame-locals
   ;; Match total local counts with different parameter counts, then force
   ;; two different lengths through the large-frame bucket.

@@ -65,6 +65,8 @@ Use both steps for a binary. The reader produces 16-bit tags, operands and block
 
 Ordinary WAT and existing modules remain valid inputs to `compact-module`. If you give an ordinary module directly to a compact engine, the instance keeps a reference to the original tree. Explicit inspection and debugger stops still expose ordinary instructions. See the [loading and validation measurements](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#shared-compact-code).
 
+The compact tier runs stretches of locals, constants, i32 arithmetic, comparisons and untaken `br_if` in one loop, and opens directly nested blocks (the usual shape of a `br_table`) in one step. Fuel charges and stop locations stay exact.
+
 The counter `:compact-dispatches` records instructions handled directly, excluding interpreter fallbacks, and is published on return from the outermost call. A stopped frame keeps its old definition. New calls through a saved export see the replacement. See the [live edit and benchmarks](https://github.com/egao1980/cl-stack-demos/tree/main/harness/wasm#compact-instructions-and-direct-dispatch).
 
 ### Compiled calls

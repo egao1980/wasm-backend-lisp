@@ -224,7 +224,12 @@ popped index, checked against USE: its canonical-type a subtype of USE's
 
 (defun effective-address (data memarg address width bits)
   "ADDRESS (BITS wide, unsigned) plus the memarg offset, checked against DATA."
-  (let ((ea (+ (ux address bits) (memarg-offset memarg))))
+  (declare (type octets data) (type (integer 1 16) width))
+  (let* ((offset (memarg-offset memarg))
+         (ea (if (and (eql bits 32) (typep offset '(unsigned-byte 32))
+                      (typep address '(signed-byte 32)))
+                 (+ (ux address 32) offset)
+                 (+ (ux address bits) offset))))
     (when (> (+ ea width) (length data))
       (trap 'wasm-memory-out-of-bounds))
     ea))

@@ -147,3 +147,148 @@
     (ok (equal '(55) (invoke i f '(10))))
     (redefine-fields i (w "(func $count (param i32) (result i32) local.get 0 i32.const 9 i32.add)"))
     (ok (equal '(19) (invoke i f '(10))))))
+
+(defparameter *parity-wat*
+  "(module
+     (memory $m (export `mem`) 1 2)
+     (memory $m2 (export `mem2`) 1 2)
+     (memory $m64 (export `mem64`) i64 1 2)
+     ;; Faults inside an arm of a nested if, with an operand waiting below it.
+     (func $arms (export `arms`) (param $p i32) (param $n i32) (result i32) (local $a i32) (local $b i32)
+       loop
+         local.get $a
+         local.get $n i32.const 1 i32.and
+         if
+           local.get $n i32.const 2 i32.and
+           if
+             local.get $p local.get $n i32.store8
+             local.get $p i32.load8_u offset=3 local.set $b
+           else
+             local.get $p local.get $a i32.store offset=2 align=1
+             local.get $p i32.load offset=4 align=1 local.set $b
+           end
+         else
+           local.get $p i32.load8_u offset=1 local.set $b
+         end
+         local.get $b i32.add local.set $a
+         local.get $p i32.const 1 i32.add local.set $p
+         local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+       end local.get $a)
+     ;; An if with a result: not compiled.
+     (func $value-arms (export `value-arms`) (param $p i32) (param $n i32) (result i32) (local $a i32)
+       loop
+         local.get $a
+         local.get $n i32.const 1 i32.and
+         if (result i32)
+           local.get $p local.get $n i32.store8
+           local.get $p i32.load8_u offset=3
+         else
+           local.get $p i32.load8_u offset=1
+         end
+         i32.add local.set $a
+         local.get $p i32.const 1 i32.add local.set $p
+         local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+       end local.get $a)
+     (func $f32s (export `f32s`) (param $p i32) (param $n i32) (result f32) (local $a f32)
+       loop
+         local.get $a f32.const 1.1 f32.mul f32.const 0.7 f32.add local.set $a
+         local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+       end local.get $a)
+     (func $f64s (export `f64s`) (param $p i32) (param $n i32) (result f64) (local $a f64)
+       loop
+         local.get $a f64.const -1.0625 f64.mul f64.const 0.1 f64.sub local.set $a
+         local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+       end local.get $a)
+     (func $two (export `two`) (param $p i32) (param $n i32) (result i32)
+       loop
+         local.get $p local.get $p i32.load8_u $m local.get $n i32.add i32.store8 $m2
+         local.get $p local.get $p i32.load8_u $m2 i32.store8 $m offset=1
+         local.get $p i32.const 1 i32.add local.set $p
+         local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+       end local.get $p)
+     ;; A 64-bit memory: not compiled.
+     (func $wide (export `wide`) (param $p i32) (param $n i32) (result i32) (local $q i64)
+       local.get $p i64.extend_i32_u local.set $q
+       loop
+         local.get $q local.get $n i32.store8 $m64
+         local.get $q local.get $q i32.load8_u $m64 i32.store8 $m64 offset=2
+         local.get $q i64.const 1 i64.add local.set $q
+         local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+       end local.get $n))")
+
+(defun parity-instance (tier)
+  (inst *parity-wat* :engine (engine :execution-tier tier)))
+
+(defun parity-observation (i name args fuel)
+  "What a call shows: its stops (kind, place, locals, operands), each fault repaired
+by growing the memories and retried, then its result and the memories."
+  (let ((mems (mapcar (lambda (m) (instance-export i m)) '("mem" "mem2" "mem64")))
+        (stops '()))
+    (dolist (mem mems)
+      (memory-write mem 65500 (make-array 36 :element-type '(unsigned-byte 8) :initial-element 7)))
+    (let ((result
+            (block call
+              (handler-bind
+                  ((wasm-trap
+                     (lambda (stop)
+                       (let ((frame (top-frame stop)))
+                         (push (list (type-of stop) (frame-where frame)
+                                     (frame-locals frame) (frame-operands frame))
+                               stops))
+                       (if (and (typep stop 'wasm-memory-out-of-bounds)
+                                (every (lambda (mem) (memory-grow mem 1)) mems))
+                           (retry-instruction stop)
+                           (return-from call :stopped)))))
+                (invoke i name args :fuel fuel)))))
+      (list result (reverse stops)
+            (mapcar (lambda (mem)
+                      (memory-read mem 65500 (- (min 65600 (* 65536 (memory-size mem))) 65500)))
+                    mems)))))
+
+(deftest whole-loop-parity
+  "Faults in nested arms, float loops, two memories and memory64 stop, resume and
+end as in the interpreter, whether or not the loop compiles (#33)."
+  (flet ((warmed (tier name)
+           (let ((i (parity-instance tier)))
+             (warm-whole i name '(0 100))
+             i)))
+    (loop for (name compiles-p) in '(("arms" t) ("value-arms" nil) ("f32s" t) ("f64s" t) ("two" t) ("wide" nil))
+          do (testing name
+               (ok (eq compiles-p (plusp (loop-metric (warmed :compiled name) :loop-iterations)))
+                   (if compiles-p "compiled" "declined"))
+               ;; Fresh instances each time: the calls grow the memories.
+               (ok (null (loop for args in '((65510 40) (65529 9) (65530 9) (65531 9) (65532 10))
+                               nconc (loop for fuel in '(nil 1 20 50 77 100 128 200)
+                                           for expected = (parity-observation (warmed :interpreter name) name args fuel)
+                                           for actual = (parity-observation (warmed :compiled name) name args fuel)
+                                           unless (equalp expected actual)
+                                             collect (list args fuel expected actual))))
+                   "the same stops, values and memories")))))
+
+(deftest whole-loop-growth-while-stopped
+  "Growing a memory while the call is stopped loses no store of a compiled batch;
+growing it from another thread while the call runs is not supported (#33)."
+  (dolist (tier '(:interpreter :compiled))
+    (let* ((i (inst "(module (memory (export `mem`) 1 100)
+                       (func (export `fill`) (param $p i32) (param $n i32)
+                         loop
+                           local.get $p i32.const 1 i32.store8
+                           local.get $p i32.const 1 i32.add local.set $p
+                           local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+                         end))"
+                    :engine (engine :execution-tier tier)))
+           (mem (instance-export i "mem"))
+           (stops 0))
+      (warm-whole i "fill" '(0 100))
+      (memory-write mem 0 (make-array 60000 :element-type '(unsigned-byte 8) :initial-element 0))
+      (handler-bind ((wasm-interrupted
+                       (lambda (stop)
+                         (incf stops)
+                         (memory-grow mem 1)
+                         (when (< stops 50)
+                           (interrupt-call (wasm-stop-call stop)))
+                         (continue stop))))
+        (invoke i "fill" '(0 60000) :on-start #'interrupt-call))
+      (ok (= 50 stops) (format nil "~A: grown at each stop" tier))
+      (ok (= 51 (memory-size mem)))
+      (ok (every #'plusp (memory-read mem 0 60000)) "every store is there"))))

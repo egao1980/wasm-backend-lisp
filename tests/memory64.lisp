@@ -61,6 +61,26 @@
     (ok (typep (caught (invoke i "via" (list (expt 2 32)))) 'wasm-trap))
     (ok (eq :i64 (limits-address-type (table-limits (extern-type (instance-export i "t"))))))))
 
+(deftest impossible-minimum
+  "A minimum the host cannot allocate is a wasm-exhaustion naming the field (#61)."
+  (flet ((exhausted (text)
+           (let ((c (caught (inst text))))
+             (list (typep c 'wasm-exhaustion)
+                   (and (typep c 'wasm-trap)
+                        (wasm-trap-instance c)
+                        (null (wasm-stop-call c))
+                        (let ((index (wasm-trap-index c)))
+                          (list (idx-value index) (idx-name index))))
+                   (and c (search "out of memory" (princ-to-string c)) t)))))
+    (ok (equal '(t (0 nil) t) (exhausted "(module (memory i64 200000000000000))")))
+    (ok (equal '(t (1 "big") t)
+               (exhausted "(module (memory 1) (memory $big i64 200000000000000))")))
+    (ok (equal '(t (1 "big") t)
+               (exhausted "(module (table 1 funcref) (table $big i64 5000000000000000000 funcref))")))
+    ;; Below ARRAY-DIMENSION-LIMIT on a 64-bit Lisp, above any heap.
+    (ok (equal '(t (0 nil) t) (exhausted "(module (memory i64 200000000))")))
+    (ok (equal '(t (0 nil) t) (exhausted "(module (table i64 20000000000000 funcref))")))))
+
 (defun memory64-session ()
   (let ((i (inst *mem64-wat*)))
     (invoke i "grow" '(1))

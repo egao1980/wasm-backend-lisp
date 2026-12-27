@@ -12,11 +12,17 @@
 (defun make-octets (n)
   (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
 
-(defun allocate (n make)
-  "MAKE called on N: an array of N elements, or NIL when the host refuses one."
+(defun allocate (n octets make)
+  "MAKE called on N: an array of N elements of OCTETS each, or NIL when the host
+refuses one. 2^45 octets are past any host's memory; CCL dies on 2^47."
   (and (< n array-dimension-limit)
+       (< (* n octets) (expt 2 45))
        (handler-case (funcall make n)
          (storage-condition () nil))))
+
+(defun allocate-pages (n)
+  "N memory pages of zeros, or NIL when the host refuses."
+  (allocate (* n +page+) 1 #'make-octets))
 
 (defun out-of-memory (instance &optional field index)
   "Signal wasm-exhaustion, \"out of memory\", outside a running call: FIELD, at INDEX
@@ -372,7 +378,7 @@ module's (a rec group member or a non-final type keeps its identity)."))
   "A fresh lisp-memory for the memory field MEMORY, the next one of INSTANCE."
   (let ((limits (memory-limits memory)))
     (make-instance 'lisp-memory
-                   :data (or (allocate (* (limits-min limits) +page+) #'make-octets)
+                   :data (or (allocate-pages (limits-min limits))
                              (out-of-memory instance memory
                                             (make-idx (length (instance-memories instance))
                                                       :name (memory-name memory))))
@@ -389,7 +395,7 @@ the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
     (when (<= new (min (or (lisp-memory-maximum memory) limit) limit))
       (if (zerop delta)
           old
-          (let ((data (allocate (* new +page+) #'make-octets)))
+          (let ((data (allocate-pages new)))
             (when data
               (replace data (lisp-memory-data memory))
               (setf (lisp-memory-data memory) data)
@@ -431,7 +437,7 @@ the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
 
 (defun allocate-elements (n init)
   "N table elements set to INIT, or NIL when the host refuses."
-  (allocate n (lambda (n) (make-array n :initial-element init))))
+  (allocate n 8 (lambda (n) (make-array n :initial-element init))))
 
 (defun make-table (instance table init)
   "A fresh lisp-table for the table field TABLE, the next one of INSTANCE, its

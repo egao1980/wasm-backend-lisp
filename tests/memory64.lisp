@@ -79,7 +79,8 @@
                (exhausted "(module (table 1 funcref) (table $big i64 5000000000000000000 funcref))")))
     ;; Below ARRAY-DIMENSION-LIMIT on a 64-bit Lisp, above any heap.
     (ok (equal '(t (0 nil) t) (exhausted "(module (memory i64 200000000))")))
-    (ok (equal '(t (0 nil) t) (exhausted "(module (table i64 20000000000000 funcref))")))))
+    (ok (equal '(t (0 nil) t) (exhausted "(module (table i64 20000000000000 funcref))")))
+    (ok (equal '(t (0 nil) t) (exhausted "(module (table i64 1000000000000 funcref))")))))
 
 (defun memory64-session ()
   (let ((i (inst *mem64-wat*)))

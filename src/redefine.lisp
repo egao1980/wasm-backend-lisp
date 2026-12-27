@@ -34,7 +34,7 @@ one, returns the function that installs it."
              (memory (aref (instance-memories instance) index))
              (limits (memory-limits new))
              (data (when (> (limits-min limits) (memory-size memory))
-                     (or (allocate (* (limits-min limits) +page+) #'make-octets)
+                     (or (allocate-pages (limits-min limits))
                          (out-of-memory instance new (make-idx index :name (memory-name new)))))))
         (lambda ()
           (setf (lisp-memory-maximum memory) (limits-max limits))

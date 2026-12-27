@@ -12,6 +12,24 @@
 (defun make-octets (n)
   (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
 
+(defun allocate (n octets make)
+  "MAKE called on N: an array of N elements of OCTETS each, or NIL when the host
+refuses one. 2^45 octets are past any host's memory; CCL dies on 2^47."
+  (and (< n array-dimension-limit)
+       (< (* n octets) (expt 2 45))
+       (handler-case (funcall make n)
+         (storage-condition () nil))))
+
+(defun allocate-pages (n)
+  "N memory pages of zeros, or NIL when the host refuses."
+  (allocate (* n +page+) 1 #'make-octets))
+
+(defun out-of-memory (instance &optional field index)
+  "Signal wasm-exhaustion, \"out of memory\", outside a running call: FIELD, at INDEX
+(an idx) of INSTANCE, needs more than the host or the engine's bound gives."
+  (error 'wasm-exhaustion :message "out of memory" :instance instance
+                          :field field :index index))
+
 (defun idx-n (x)
   "The number of index X: an idx or an integer; NIL is 0."
   (cond ((null x) 0)
@@ -356,6 +374,17 @@ module's (a rec group member or a non-final type keeps its identity)."))
    (maximum :initarg :maximum :accessor lisp-memory-maximum)
    (address-bits :initarg :address-bits :initform 32 :reader lisp-memory-address-bits)))
 
+(defun make-memory (instance memory)
+  "A fresh lisp-memory for the memory field MEMORY, the next one of INSTANCE."
+  (let ((limits (memory-limits memory)))
+    (make-instance 'lisp-memory
+                   :data (or (allocate-pages (limits-min limits))
+                             (out-of-memory instance memory
+                                            (make-idx (length (instance-memories instance))
+                                                      :name (memory-name memory))))
+                   :maximum (limits-max limits)
+                   :address-bits (address-bits limits))))
+
 (defun grow-memory (memory delta)
   "Grow MEMORY by DELTA pages, new pages zero: the old size in pages, or NIL when
 the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
@@ -363,16 +392,14 @@ the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
   (let* ((old (floor (length (lisp-memory-data memory)) +page+))
          (new (+ old delta))
          (limit (if (= 64 (lisp-memory-address-bits memory)) (expt 2 48) +max-pages+)))
-    (when (and (<= new (min (or (lisp-memory-maximum memory) limit) limit))
-               (< (* new +page+) array-dimension-limit))
-      (unless (zerop delta)
-        (let ((data (handler-case (make-octets (* new +page+))
-                      (storage-condition () nil))))
-          (unless data
-            (return-from grow-memory nil))
-          (replace data (lisp-memory-data memory))
-          (setf (lisp-memory-data memory) data)))
-      old)))
+    (when (<= new (min (or (lisp-memory-maximum memory) limit) limit))
+      (if (zerop delta)
+          old
+          (let ((data (allocate-pages new)))
+            (when data
+              (replace data (lisp-memory-data memory))
+              (setf (lisp-memory-data memory) data)
+              old))))))
 
 (defmethod extern-type ((memory lisp-memory))
   (make-instance 'memory :limits (make-instance 'limits :minimum (memory-size memory)
@@ -408,20 +435,36 @@ the maximum (declared, else 65536 pages for a 32-bit memory and 2^48 for a
     (check-concrete-ref value (lisp-table-ref-type table)
                         (and instance (instance-identities instance)) table)))
 
+(defun allocate-elements (n init)
+  "N table elements set to INIT, or NIL when the host refuses."
+  (allocate n 8 (lambda (n) (make-array n :initial-element init))))
+
+(defun make-table (instance table init)
+  "A fresh lisp-table for the table field TABLE, the next one of INSTANCE, its
+elements set to INIT."
+  (let ((limits (table-limits table)))
+    (make-instance 'lisp-table
+                   :elements (or (allocate-elements (limits-min limits) init)
+                                 (out-of-memory instance table
+                                                (make-idx (length (instance-tables instance))
+                                                          :name (table-name table))))
+                   :maximum (limits-max limits)
+                   :ref-type (table-ref-type table)
+                   :address-bits (address-bits limits)
+                   :instance instance)))
+
 (defun grow-table (table delta init)
   "Grow TABLE by DELTA elements set to INIT: the old size, or NIL."
   (let* ((old (length (lisp-table-elements table)))
          (new (+ old delta)))
-    (when (and (<= new (or (lisp-table-maximum table) (1- (expt 2 (lisp-table-address-bits table)))))
-               (< new array-dimension-limit))
-      (unless (zerop delta)
-        (let ((elements (handler-case (make-array new :initial-element init)
-                          (storage-condition () nil))))
-          (unless elements
-            (return-from grow-table nil))
-          (replace elements (lisp-table-elements table))
-          (setf (lisp-table-elements table) elements)))
-      old)))
+    (when (<= new (or (lisp-table-maximum table) (1- (expt 2 (lisp-table-address-bits table)))))
+      (if (zerop delta)
+          old
+          (let ((elements (allocate-elements new init)))
+            (when elements
+              (replace elements (lisp-table-elements table))
+              (setf (lisp-table-elements table) elements)
+              old))))))
 
 (defmethod extern-type ((table lisp-table))
   (make-instance 'table :limits (make-instance 'limits :minimum (table-size table)

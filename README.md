@@ -106,6 +106,14 @@ Each iteration reserves enough fuel and time before the next poll for the longes
 
 Use `execution-statistics` to check whether a loop compiled. `:loop-compilations` counts generated loops, `:loop-runs` counts entries that completed at least one iteration, and `:loop-iterations` counts completed iterations. The aggregate compilation and execution counts include loop units and entries.
 
+To see why a loop did not compile, set [log-protocol](https://github.com/egao1980/log-protocol)'s level to `:debug`:
+
+```lisp
+(stack-log:set-level :debug)
+```
+
+Each compilation logs one line, `compiled` or `reused from the region cache`, with the function index and name, the unit (`:span`, `:loop` or `:region`) and, when compiled, the milliseconds it took. A loop the compiler does not support logs `declined`. Generated code that fails to compile is a bug in this backend: that is a warning, with the compiler's messages in the line, and the interpreter runs the code.
+
 ### Reusing compiled regions
 
 Keep a cache alive across engine lifetimes to reuse generated loops. The same cache works after reparsing the Wasm. Each engine still owns its plans, debugger state and runtime checks.
@@ -173,7 +181,7 @@ A call can be bounded. Fuel is a budget of instructions; `:max-depth` limits how
 ;; signals WASM-CALL-STACK-EXHAUSTED: "call stack exhausted: func 0 $fac, call (body 2 else 4)"
 ```
 
-GC arrays are bounded too: `array.new` longer than the engine's `:max-array-length` (default 2^26 elements) traps with "out of memory" (a `wasm-exhaustion`) instead of filling the Lisp heap. Values you pass in from Lisp (arguments, globals, tables, struct and array fields) are checked against their exact struct or array type and signal `wasm-value-error` when they do not fit.
+GC arrays are bounded too: `array.new` longer than the engine's `:max-array-length` (default 2^26 elements) traps with "out of memory" (a `wasm-exhaustion`) instead of filling the Lisp heap. The same limit holds for the initializers of globals, tables and element segments. A memory or table whose minimum size the host cannot allocate gives a `wasm-exhaustion` too, naming the field. In `redefine-fields` both are refused with a `wasm-access-error`, and the instance stays as it was. Values you pass in from Lisp (arguments, globals, tables, struct and array fields) are checked against their exact struct or array type and signal `wasm-value-error` when they do not fit.
 
 ## Catch a trap and fix it
 
@@ -345,7 +353,7 @@ The engine API is [wasm-protocol](https://github.com/egao1980/wasm-protocol#refe
 | Capabilities | `:fuel`, `:live-frames`, `:step`, `:interrupt`, `:redefine`, `:snapshot`. |
 | Restarts at a stop | `retry-instruction`, `use-value`, `restart-frame`, `return-from-frame`; also `continue` and `step-into` / `step-over` / `step-out` at a step or breakpoint. |
 | Stack | Its own frame stack: WebAssembly calls do not grow the Lisp stack. |
-| Threads | `call-frames` of a stopped call can be read from any thread; `interrupt-call` stops a call from another one. `invoke … :on-start` gives you that call before its first instruction. |
+| Threads | `call-frames` of a stopped call can be read from any thread; `interrupt-call` stops a call from another one. `invoke … :on-start` gives you that call before its first instruction. Memories and tables have no lock: grow or write one from the call's own host functions, or while the call is stopped. From another thread while the call runs, stores can be lost, in every tier. |
 
 ## Tests
 

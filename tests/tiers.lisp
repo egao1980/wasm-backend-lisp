@@ -129,6 +129,68 @@
       (ok (eql 0 (getf stats :compilations)))
       (ok (eql 0 (getf stats :predecoded-runs))))))
 
+(defclass recording-logger (stack-log:log-backend)
+  ((records :initform '() :accessor logger-records)))
+
+(defmethod stack-log:backend-log ((logger recording-logger) level name message &key fields &allow-other-keys)
+  (push (list* level name message fields) (logger-records logger)))
+
+(defun records-of (thunk &optional (level :debug))
+  "The log records of THUNK at LEVEL, oldest first: (level logger message . fields)."
+  (let* ((logger (make-instance 'recording-logger))
+         (stack-log:*log-backend* logger)
+         (stack-log:*log-async* nil)
+         (stack-log:*log-filters* '())
+         (stack-log:*log-layout* :text)
+         (stack-log:*log-level* level))
+    (funcall thunk)
+    (reverse (logger-records logger))))
+
+(deftest tier-log
+  "Each compilation and each decline of the compiled tier is one line (#62)."
+  (let ((wat "(module
+                (func $plain (export `plain`) (param $n i32) (result i32) (local $a i32)
+                  loop
+                    local.get $a local.get $n i32.add local.set $a
+                    local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+                  end local.get $a)
+                (func $odd (export `odd`) (param $n i32) (result i32) (local $a i32)
+                  loop
+                    local.get $n i32.popcnt local.set $a
+                    local.get $n i32.const 1 i32.sub local.tee $n br_if 0
+                  end local.get $a))"))
+    (labels ((instance (&rest initargs)
+               (inst wat :engine (apply #'engine :execution-tier :compiled initargs)))
+             (loops (records message)
+               (remove-if-not (lambda (r)
+                                (and (equal message (third r))
+                                     (member (getf (cdddr r) :unit) '(:loop :region))))
+                              records)))
+      (testing "a compiled loop"
+        (let* ((records (records-of (lambda () (invoke (instance) "plain" '(4000)))))
+               (compiled (loops records "compiled"))
+               (fields (cdddr (first compiled))))
+          (ok (= 1 (length compiled)))
+          (ok (equal '(:debug "WASM-BACKEND-LISP") (subseq (first compiled) 0 2)))
+          (ok (equal '(0 "plain" :loop) (list (getf fields :function) (getf fields :name) (getf fields :unit))))
+          (ok (typep (getf fields :ms) '(real 0)))
+          (ok (null (loops records "declined")))))
+      (testing "a declined loop"
+        (let* ((i (instance))
+               (records (records-of (lambda () (invoke i "odd" '(4000)) (invoke i "odd" '(4000)))))
+               (declined (loops records "declined")))
+          (ok (= 1 (length declined)) "one line, not one per run")
+          (ok (eql 1 (getf (cdddr (first declined)) :function)))
+          (ok (null (loops records "compiled")))))
+      (testing "a cached loop"
+        (let ((cache (make-instance 'wasm-backend-lisp:region-cache)))
+          (invoke (instance :region-cache cache) "plain" '(4000))
+          (let ((records (records-of (lambda () (invoke (instance :region-cache cache) "plain" '(4000))))))
+            (ok (= 1 (length (loops records "reused from the region cache"))))
+            (ok (null (loops records "compiled"))))))
+      (ok (null (records-of (lambda () (invoke (instance) "plain" '(4000))) :info))
+          "nothing above debug when all is well"))))
+
 (deftest compact-dispatch-and-replay
   (let ((ref (tier-instance :interpreter)) (counts nil))
     (ok (zerop (getf (wasm-backend-lisp:execution-statistics

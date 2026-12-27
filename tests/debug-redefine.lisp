@@ -137,6 +137,33 @@
       (ok (and (instance-export i "t2") (eq (instance-export i "t2") (instance-extern i :table 1))))
       (ok (and (instance-export i "t2") (eql 2 (table-size (instance-export i "t2"))))))))
 
+(deftest redefine-beyond-host-memory
+  "A minimum the host cannot allocate refuses the whole redefinition (#60, #61)."
+  (let* ((i (inst "(module (memory $m (export `m`) i64 1) (table $t (export `t`) i64 1 funcref)
+                     (global $g (export `g`) i32 (i32.const 1))
+                     (func $f (export `f`) (result i32) (i32.const 1)))"))
+         (module (instance-module i))
+         (others "(func $f (result i32) (i32.const 2)) (global $g i32 (i32.const 2))
+                  (func $new (result i32) (i32.const 3)) (global $h i32 (i32.const 3)) "))
+    (dolist (field '("(memory $m i64 200000000000000)"
+                     "(table $t i64 5000000000000000000 funcref)"
+                     "(memory $m2 i64 200000000000000)"
+                     "(table $t2 i64 5000000000000000000 funcref)"))
+      (testing field
+        (ok (access-error-p (redefine i (concatenate 'string others field)) "out of memory"))
+        (ok (eq module (instance-module i)) "the module is unchanged")
+        (ok (equal '(1) (invoke i "f" '())) "the old function")
+        (ok (eql 1 (global-value (instance-export i "g"))) "the old global")
+        (ok (eql 1 (memory-size (instance-export i "m"))))
+        (ok (eql 1 (table-size (instance-export i "t"))))
+        (ok (notany (lambda (kind) (instance-extern i kind 1)) '(:func :global :memory :table))
+            "nothing was added")))
+    (ok (equal '(1 nil) (limits-of (instance-export i "m"))) "the old maximum")
+    (ok (consp (redefine i (concatenate 'string others "(memory $m i64 2) (export `new` (func $new))")))
+        "a later redefinition starts clean")
+    (ok (equal '((2) (3) 2)
+               (list (invoke i "f" '()) (invoke i "new" '()) (memory-size (instance-export i "m")))))))
+
 (deftest redefine-segments
   (testing "data"
     (let* ((i (redef-instance))
@@ -169,6 +196,17 @@
       (ok (and (typep c 'wasm-trap) (null (wasm-stop-call c))) "no call")
       (ok (equal '(nil nil nil) restarts) "no restarts")
       (ok (equalp (octets 113) (memory-read mem 10 1)) "the segment before it applied"))))
+
+(deftest redefine-segments-after-a-trap
+  "A segment out of bounds leaves the segments after it stored, as the module says."
+  (let ((i (redef-instance)))
+    (ok (typep (redefine i "(data (i32.const 65535) `ab`) (data $late `xyz`)
+                            (func $late (export `late`)
+                              (memory.init $late (i32.const 20) (i32.const 0) (i32.const 3)))")
+               'wasm-memory-out-of-bounds))
+    (ok (consp (redefine i "(export `l2` (func $late))")))
+    (ok (equal '() (value-or-condition (invoke i "l2" '()))))
+    (ok (equalp (octets 120 121 122) (memory-read (instance-export i "mem") 20 3)))))
 
 (deftest redefine-exports-and-types
   (let* ((i (redef-instance))

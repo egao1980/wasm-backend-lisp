@@ -110,18 +110,18 @@ Signals wasm-access-error for an immutable field."
 (defun default-struct (layout)
   (make-lisp-struct layout (copy-seq (gc-layout-defaults layout))))
 
-(defun check-array-length (n)
-  "Trap (wasm-exhaustion, \"out of memory\") when an array of N elements is longer
-than the running engine's :max-array-length."
-  (when (and *run* (> n (engine-max-array-length (run-engine *run*))))
-    (trap 'wasm-exhaustion :message "out of memory")))
+(defun array-length-operand (run)
+  "The popped length of a new array, or a trap (wasm-exhaustion, \"out of memory\")
+when it is above the engine's :max-array-length. EVAL-CONST has its own check."
+  (let ((n (ux (pop-value run) 32)))
+    (when (> n (engine-max-array-length (run-engine run)))
+      (trap 'wasm-exhaustion :message "out of memory"))
+    n))
 
 (defun new-array (layout n value)
-  (check-array-length n)
   (make-lisp-array layout (make-array n :initial-element (pack layout 0 value))))
 
 (defun default-array (layout n)
-  (check-array-length n)
   (make-lisp-array layout (make-array n :initial-element (svref (gc-layout-defaults layout) 0))))
 
 (defun fixed-array (layout values)
@@ -218,13 +218,13 @@ than the running engine's :max-array-length."
 ;;; Arrays
 
 (defop :array.new (run frame node)
-  (let* ((n (ux (pop-value run) 32))
+  (let* ((n (array-length-operand run))
          (value (pop-value run)))
     (push-value run (new-array (type-layout (act-instance frame) (arg node)) n value))
     nil))
 
 (defop :array.new_default (run frame node)
-  (push-value run (default-array (type-layout (act-instance frame) (arg node)) (ux (pop-value run) 32)))
+  (push-value run (default-array (type-layout (act-instance frame) (arg node)) (array-length-operand run)))
   nil)
 
 (defop :array.new_fixed (run frame node)

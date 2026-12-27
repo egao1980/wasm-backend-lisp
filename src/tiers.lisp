@@ -502,12 +502,26 @@ from the real stack and push surviving outputs using normal stack growth."
                (when fast-p (decf (tier-state-fast-promotions state)))
                (incf (tier-state-compiling state))))))))
 
+(defun log-unit (level message unit act &rest fields)
+  "Log MESSAGE about generated UNIT (NIL: a span) of the function ACT runs. Call it
+with no lock held: a log backend is the application's code."
+  (let ((idx (cell-idx (act-cell act))))
+    (stack-log:log-record level "WASM-BACKEND-LISP" message
+                          (list* :function (idx-value idx) :name (idx-name idx)
+                                 :unit (cond ((or (null unit) (not (loop-unit-loop-p unit))) :span)
+                                             ((loop-unit-region-p unit) :region)
+                                             (t :loop))
+                                 fields))))
+
 (defun candidate-form (candidate act)
   (let ((unit (make-loop-unit :code (candidate-code candidate)
                               :loop-p (candidate-loop-p candidate))))
-    (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
-      (multiple-value-bind (form transient) (loop-form unit act (candidate-profile candidate))
-        (values form unit transient)))))
+    (multiple-value-bind (form transient)
+        (concurrency-protocol:with-lock ((instance-function-lock (act-instance act)))
+          (loop-form unit act (candidate-profile candidate)))
+      (unless (or form transient)
+        (log-unit :debug "declined" unit act))
+      (values form unit transient))))
 
 (defun decline-promotion (state plan region unit transient)
   ;; Keep decoded spans even if the candidate fails. Without spans, move
@@ -569,25 +583,45 @@ the original template. Reject unknown literals or quoted objects."
               (atomic-protocol:atomic-reference-update
                (tier-state-cache-evictions state) #'1+)))))))
 
+(defun compile-form (form)
+  "Values: the function of the generated lambda FORM, NIL when it does not compile,
+and what the compiler wrote."
+  (let* ((function nil)
+         (diagnostics
+           (with-output-to-string (*error-output*)
+             (handler-case
+                 (multiple-value-bind (compiled warnings failure) (cl:compile nil form)
+                   (declare (ignore warnings))
+                   (unless failure (setf function compiled)))
+               (program-error (c) (princ c *error-output*))))))
+    (values function diagnostics)))
+
 (defun region-function (state form unit act)
   (let* ((cache (tier-state-region-cache state))
          (key (and cache (region-key form unit act))))
     (when key
       (let ((hit (cached-function cache key)))
-        (when hit (return-from region-function (values hit t)))
+        (when hit
+          (log-unit :debug "reused from the region cache" unit act)
+          (return-from region-function (values hit t)))
         (atomic-protocol:atomic-reference-update (tier-state-cache-misses state) #'1+)))
-    (multiple-value-bind (function warnings failure)
-        (handler-case (cl:compile nil form)
-          (program-error () nil))
-      (declare (ignore warnings))
-      (when (and function (not failure))
-        (atomic-protocol:atomic-reference-update (tier-state-compilations state) #'1+)
-        (when (and unit (loop-unit-loop-p unit))
-          (atomic-protocol:atomic-reference-update (tier-state-loop-compilations state) #'1+))
-        (when (and unit (loop-unit-region-p unit))
-          (atomic-protocol:atomic-reference-update (tier-state-region-compilations state) #'1+))
-        (when key (remember-function cache key function state))
-        function))))
+    (let ((start (get-internal-real-time)))
+      (multiple-value-bind (function diagnostics) (compile-form form)
+        (cond (function
+               (atomic-protocol:atomic-reference-update (tier-state-compilations state) #'1+)
+               (when (and unit (loop-unit-loop-p unit))
+                 (atomic-protocol:atomic-reference-update (tier-state-loop-compilations state) #'1+))
+               (when (and unit (loop-unit-region-p unit))
+                 (atomic-protocol:atomic-reference-update (tier-state-region-compilations state) #'1+))
+               (when key (remember-function cache key function state))
+               (log-unit :debug "compiled" unit act
+                         :ms (/ (* 1000.0 (- (get-internal-real-time) start))
+                                internal-time-units-per-second))
+               function)
+              (t
+               (log-unit :warn "generated code does not compile, the interpreter runs it" unit act
+                         :diagnostics diagnostics)
+               nil))))))
 
 (defun promote-region (state plan region act initial-p ticket)
   "Lower and compile outside the tier lock. If compilation unwinds,

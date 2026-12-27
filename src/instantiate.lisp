@@ -16,7 +16,12 @@ constants, extended constants (i32/i64 add, sub, mul) and the GC constructors."
            (arith (function bits)
              (let* ((b (pop stack))
                     (a (pop stack)))
-               (sx (funcall function a b) bits))))
+               (sx (funcall function a b) bits)))
+           (pop-length ()
+             (let ((n (ux (pop stack) 32)))
+               (when (> n (engine-max-array-length (instance-engine instance)))
+                 (out-of-memory instance))
+               n)))
       (dolist (node expression (first stack))
         (let* ((args (instruction-args node))
                (arg (first args))
@@ -41,10 +46,10 @@ constants, extended constants (i32/i64 add, sub, mul) and the GC constructors."
                       (new-struct layout (pop-n (length (gc-layout-packs layout))))))
                    (:struct.new_default (default-struct (type-layout instance arg)))
                    (:array.new
-                    (let* ((n (ux (pop stack) 32))
+                    (let* ((n (pop-length))
                            (value (pop stack)))
                       (new-array (type-layout instance arg) n value)))
-                   (:array.new_default (default-array (type-layout instance arg) (ux (pop stack) 32)))
+                   (:array.new_default (default-array (type-layout instance arg) (pop-length)))
                    (:array.new_fixed (fixed-array (type-layout instance arg) (pop-n (second args)))))))
           (push value stack))))))
 
@@ -67,6 +72,23 @@ constants, extended constants (i32/i64 add, sub, mul) and the GC constructors."
       (error 'wasm-memory-out-of-bounds :instance instance :field segment
                                         :index (make-idx n :name (data-name segment))))
     (replace data octets :start1 d)))
+
+(defun segment-elements (instance segment)
+  "The elements of element segment SEGMENT, evaluated."
+  (map 'simple-vector (lambda (item) (eval-const instance item)) (elem-items segment)))
+
+(defun apply-elem (instance segment n)
+  "Copy element segment N, SEGMENT, into its table when active; drop it unless passive."
+  (case (elem-mode segment)
+    (:active (init-table instance segment n)
+             (drop-segment instance :elem n))
+    (:declarative (drop-segment instance :elem n))))
+
+(defun apply-data (instance segment n)
+  "Copy data segment N, SEGMENT, into its memory and drop it when active."
+  (when (eq (data-mode segment) :active)
+    (init-memory instance segment n)
+    (drop-segment instance :data n)))
 
 (defmethod engine-instantiate ((engine lisp-engine) module externs)
   (let ((instance (make-instance 'lisp-instance :engine engine :module module))
@@ -91,25 +113,11 @@ constants, extended constants (i32/i64 add, sub, mul) and the GC constructors."
                                          :instance instance)
                           (instance-globals instance)))
     (dolist (table (module-tables module))
-      (let ((limits (table-limits table))
-            (init (table-init table)))
-        (vector-push-extend (make-instance 'lisp-table
-                                           :elements (make-array (limits-min limits)
-                                                                 :initial-element (if init
-                                                                                      (eval-const instance init)
-                                                                                      :null))
-                                           :maximum (limits-max limits)
-                                           :ref-type (table-ref-type table)
-                                           :address-bits (address-bits limits)
-                                           :instance instance)
+      (let ((init (table-init table)))
+        (vector-push-extend (make-table instance table (if init (eval-const instance init) :null))
                             (instance-tables instance))))
     (dolist (memory (module-memories module))
-      (let ((limits (memory-limits memory)))
-        (vector-push-extend (make-instance 'lisp-memory
-                                           :data (make-octets (* (limits-min limits) +page+))
-                                           :maximum (limits-max limits)
-                                           :address-bits (address-bits limits))
-                            (instance-memories instance))))
+      (vector-push-extend (make-memory instance memory) (instance-memories instance)))
     (setf (instance-export-list instance)
           (mapcar (lambda (export)
                     (cons (export-name export)
@@ -117,26 +125,15 @@ constants, extended constants (i32/i64 add, sub, mul) and the GC constructors."
                                 (idx-n (export-index export)))))
                   (module-exports module)))
     (setf (instance-elems instance)
-          (map 'simple-vector
-               (lambda (segment)
-                 (map 'simple-vector (lambda (item) (eval-const instance item))
-                      (elem-items segment)))
-               elems)
+          (map 'simple-vector (lambda (segment) (segment-elements instance segment)) elems)
           (instance-datas instance)
           (map 'simple-vector (lambda (segment) (coerce (data-bytes segment) 'octets)) datas))
     (loop for segment in elems
           for n from 0
-          do (case (elem-mode segment)
-               (:active
-                (init-table instance segment n)
-                (drop-segment instance :elem n))
-               (:declarative
-                (drop-segment instance :elem n))))
+          do (apply-elem instance segment n))
     (loop for segment in datas
           for n from 0
-          when (eq (data-mode segment) :active)
-            do (init-memory instance segment n)
-               (drop-segment instance :data n))
+          do (apply-data instance segment n))
     (let ((start (module-start module)))
       (when start
         (call-function (aref (instance-funcs instance) (idx-n (start-func start))) '())))

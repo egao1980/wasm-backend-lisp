@@ -2,10 +2,11 @@
 
 ;;; Slice 5b (#2): redefinition of a live instance (the brief's table). The
 ;;; protocol has read, refused and validated the fields; MODULE is the merged
-;;; module. Refusals here (a maximum below the current size) come before any
-;;; change. Then: types, funcs (a redefined func goes into its cell; running
-;;; frames keep their body until restart-frame), globals, tables, memories,
-;;; exports, then segments replaced and the active ones applied in field order.
+;;; module. PREPARE-FIELDS does what can fail (evaluate initializers, allocate) and
+;;; puts the instance back when it does. Then nothing fails until the active
+;;; segments are applied, last, in field order: a trap there leaves the instance
+;;; running MODULE. A redefined func goes into its cell; running frames keep their
+;;; body until restart-frame.
 
 (defun old-index (module old kind)
   "The index of the field OLD of MODULE in the KIND index space."
@@ -25,36 +26,38 @@
                (error 'wasm-access-error :message "maximum below current size"
                                          :object instance)))))
 
-(defun redefine-memory (instance new old module)
-  (let ((limits (memory-limits new)))
-    (if old
-        (let ((memory (aref (instance-memories instance) (old-index module old :memory))))
+(defun prepare-memory (instance new old module)
+  "Allocate what the memory field NEW needs. A new memory is added; for a redefined
+one, returns the function that installs it."
+  (if old
+      (let* ((index (old-index module old :memory))
+             (memory (aref (instance-memories instance) index))
+             (limits (memory-limits new))
+             (data (when (> (limits-min limits) (memory-size memory))
+                     (or (allocate-pages (limits-min limits))
+                         (out-of-memory instance new (make-idx index :name (memory-name new)))))))
+        (lambda ()
           (setf (lisp-memory-maximum memory) (limits-max limits))
-          (let ((delta (- (limits-min limits) (memory-size memory))))
-            (when (plusp delta)
-              (grow-memory memory delta))))
-        (vector-push-extend (make-instance 'lisp-memory
-                                           :data (make-octets (* (limits-min limits) +page+))
-                                           :maximum (limits-max limits)
-                                           :address-bits (address-bits limits))
-                            (instance-memories instance)))))
+          (when data
+            (setf (lisp-memory-data memory) (replace data (lisp-memory-data memory))))))
+      (vector-push-extend (make-memory instance new) (instance-memories instance))))
 
-(defun redefine-table (instance new old module)
-  (let* ((limits (table-limits new))
-         (init (if (table-init new) (eval-const instance (table-init new)) :null)))
+(defun prepare-table (instance new old module)
+  "PREPARE-MEMORY for the table field NEW."
+  (let ((init (if (table-init new) (eval-const instance (table-init new)) :null)))
     (if old
-        (let ((table (aref (instance-tables instance) (old-index module old :table))))
-          (setf (lisp-table-maximum table) (limits-max limits))
-          (let ((delta (- (limits-min limits) (table-size table))))
-            (when (plusp delta)
-              (grow-table table delta init))))
-        (vector-push-extend (make-instance 'lisp-table
-                                           :elements (make-array (limits-min limits) :initial-element init)
-                                           :maximum (limits-max limits)
-                                           :ref-type (table-ref-type new)
-                                           :address-bits (address-bits limits)
-                                           :instance instance)
-                            (instance-tables instance)))))
+        (let* ((index (old-index module old :table))
+               (table (aref (instance-tables instance) index))
+               (limits (table-limits new))
+               (elements (when (> (limits-min limits) (table-size table))
+                           (or (allocate-elements (limits-min limits) init)
+                               (out-of-memory instance new (make-idx index :name (table-name new)))))))
+          (lambda ()
+            (setf (lisp-table-maximum table) (limits-max limits))
+            (when elements
+              (setf (lisp-table-elements table)
+                    (replace elements (lisp-table-elements table))))))
+        (vector-push-extend (make-table instance new init) (instance-tables instance)))))
 
 (defun redefine-export (instance new old)
   (let ((entry (cons (export-name new)
@@ -65,37 +68,29 @@
                           :key #'car :test #'equal :count 1)
               (append (instance-export-list instance) (list entry))))))
 
-(defun segment-slot (vector old olds)
-  "Values: the index of the segment replacing OLD (in OLDS), or of a new one, and
-VECTOR extended for it when new."
-  (if old
-      (values (position old olds) vector)
-      (values (length vector) (concatenate 'simple-vector vector (vector nil)))))
+(defun store-segment (vector n contents)
+  "VECTOR with CONTENTS as segment N, extended when N is the next one."
+  (if (= n (length vector))
+      (concatenate 'simple-vector vector (vector contents))
+      (progn (setf (svref vector n) contents)
+        vector)))
 
-(defun redefine-segment (instance new old module)
-  "Put NEW in place of OLD (or add it): not dropped, then applied and dropped when
-active, dropped when declarative."
-  (etypecase new
+(defun prepare-segment (instance segment module)
+  "Evaluate the contents of SEGMENT, a field of the merged MODULE; the function that
+stores them, not dropped."
+  (etypecase segment
     (element-segment
-     (multiple-value-bind (n elems)
-         (segment-slot (instance-elems instance) old (module-elems module))
-       (setf (svref elems n)
-             (map 'simple-vector (lambda (item) (eval-const instance item)) (elem-items new))
-             (instance-elems instance) elems)
-       (undrop-segment instance :elem n)
-       (case (elem-mode new)
-         (:active (init-table instance new n)
-                  (drop-segment instance :elem n))
-         (:declarative (drop-segment instance :elem n)))))
+     (let ((n (position segment (module-elems module)))
+           (contents (segment-elements instance segment)))
+       (lambda ()
+         (setf (instance-elems instance) (store-segment (instance-elems instance) n contents))
+         (undrop-segment instance :elem n))))
     (data-segment
-     (multiple-value-bind (n datas)
-         (segment-slot (instance-datas instance) old (module-datas module))
-       (setf (svref datas n) (coerce (data-bytes new) 'octets)
-             (instance-datas instance) datas)
-       (undrop-segment instance :data n)
-       (when (eq (data-mode new) :active)
-         (init-memory instance new n)
-         (drop-segment instance :data n))))))
+     (let ((n (position segment (module-datas module)))
+           (contents (coerce (data-bytes segment) 'octets)))
+       (lambda ()
+         (setf (instance-datas instance) (store-segment (instance-datas instance) n contents))
+         (undrop-segment instance :data n))))))
 
 (defun read-compact-fields (instance module source)
   (let ((originals (make-hash-table :test 'eq)))
@@ -137,46 +132,90 @@ fields. The protocol still checks all live types and validates the change."
                           :replaces (loop for (new . old) in replaces
                                           collect (cons (replacement new) old)))))))
 
-(defmethod engine-redefine-fields ((instance lisp-instance) fields replaces module)
+(defun prepare-fields (instance fields replaces module)
+  "Add what is new in FIELDS to INSTANCE, set the redefined globals and return
+functions that install the rest, in order. When an initializer or an allocation
+fails, INSTANCE is as before: a wasm-access-error for the engine's own refusals
+(a wasm-trap would make MODULE the instance's module)."
   (let ((old-module (instance-module instance))
-        (merged module))
-    (refuse-below-size instance old-module replaces)
-    (install-types instance merged)
-    (flet ((old-of (field) (cdr (assoc field replaces :test #'eq))))
-      (concurrency-protocol:with-lock ((instance-function-lock instance))
-        (let ((funcs (instance-funcs instance)))
-          (dolist (field fields)
-            (when (typep field 'func)
-              (let ((old (old-of field)))
-                (if old
-                    (let ((index (old-index old-module old :func)))
-                      (cell-install (aref funcs index) field index))
-                    (vector-push-extend (cell-install (make-instance 'lisp-function :instance instance)
-                                                      field (fill-pointer funcs))
-                                        funcs)))))))
-      (dolist (field fields)
-        (let ((old (old-of field)))
-          (typecase field
-            (global
-             (let ((value (eval-const instance (global-init field))))
-               (if old
-                   (setf (lisp-global-value
-                          (aref (instance-globals instance) (old-index old-module old :global)))
-                         value)
-                   (vector-push-extend (make-instance 'lisp-global
-                                                      :val-type (global-val-type field)
-                                                      :mutable (global-mutable field)
-                                                      :value value
-                                                      :instance instance)
-                                       (instance-globals instance)))))
-            (table (redefine-table instance field old old-module))
-            (tag (unless old
-                   (vector-push-extend (make-tag instance field) (instance-tags instance))))
-            (memory (redefine-memory instance field old old-module)))))
-      (dolist (field fields)
-        (when (typep field 'wasm-export)
-          (redefine-export instance field (old-of field))))
-      (dolist (field fields)
-        (when (typep field '(or element-segment data-segment))
-          (redefine-segment instance field (old-of field) old-module))))
-    fields))
+        (lengths (mapcar (lambda (space) (cons space (fill-pointer space)))
+                         (list (instance-funcs instance) (instance-globals instance)
+                               (instance-tables instance) (instance-memories instance)
+                               (instance-tags instance))))
+        (old-values '())
+        (installers '())
+        (done nil))
+    (flet ((prepare (type function)
+             ;; FUNCTION returns an installer for a redefined field.
+             (dolist (field fields)
+               (when (typep field type)
+                 (let* ((old (cdr (assoc field replaces :test #'eq)))
+                        (installer (funcall function field old)))
+                   (when (functionp installer)
+                     (push installer installers)))))))
+      (handler-case
+          (unwind-protect
+               (progn
+                 (install-types instance module)
+                 (prepare 'func
+                          (lambda (func old)
+                            (let ((funcs (instance-funcs instance)))
+                              (if old
+                                  (let ((index (old-index old-module old :func)))
+                                    (lambda () (cell-install (aref funcs index) func index)))
+                                  (concurrency-protocol:with-lock ((instance-function-lock instance))
+                                    (vector-push-extend
+                                     (cell-install (make-instance 'lisp-function :instance instance)
+                                                   func (fill-pointer funcs))
+                                     funcs))))))
+                 (prepare 'global
+                          (lambda (global old)
+                            (let ((value (eval-const instance (global-init global)))
+                                  (globals (instance-globals instance)))
+                              (if old
+                                  (let ((cell (aref globals (old-index old-module old :global))))
+                                    (push (cons cell (lisp-global-value cell)) old-values)
+                                    (setf (lisp-global-value cell) value))
+                                  (vector-push-extend (make-instance 'lisp-global
+                                                                     :val-type (global-val-type global)
+                                                                     :mutable (global-mutable global)
+                                                                     :value value
+                                                                     :instance instance)
+                                                      globals)))))
+                 (prepare 'tag
+                          (lambda (tag old)
+                            (unless old
+                              (vector-push-extend (make-tag instance tag) (instance-tags instance)))))
+                 (prepare 'table
+                          (lambda (table old) (prepare-table instance table old old-module)))
+                 (prepare 'memory
+                          (lambda (memory old) (prepare-memory instance memory old old-module)))
+                 (prepare '(or element-segment data-segment)
+                          (lambda (segment old)
+                            (declare (ignore old))
+                            (prepare-segment instance segment module)))
+                 (setf done t)
+                 (nreverse installers))
+            (unless done
+              (concurrency-protocol:with-lock ((instance-function-lock instance))
+                (loop for (space . length) in lengths
+                      do (setf (fill-pointer space) length)))
+              (loop for (cell . value) in old-values
+                    do (setf (lisp-global-value cell) value))
+              (install-types instance old-module)))
+        (wasm-exhaustion (c)
+          (error 'wasm-access-error :message (princ-to-string c) :object instance))))))
+
+(defmethod engine-redefine-fields ((instance lisp-instance) fields replaces module)
+  (refuse-below-size instance (instance-module instance) replaces)
+  (let ((installers (prepare-fields instance fields replaces module)))
+    (concurrency-protocol:with-lock ((instance-function-lock instance))
+      (mapc #'funcall installers)))
+  (dolist (field fields)
+    (when (typep field 'wasm-export)
+      (redefine-export instance field (cdr (assoc field replaces :test #'eq)))))
+  (dolist (field fields)
+    (typecase field
+      (element-segment (apply-elem instance field (position field (module-elems module))))
+      (data-segment (apply-data instance field (position field (module-datas module))))))
+  fields)

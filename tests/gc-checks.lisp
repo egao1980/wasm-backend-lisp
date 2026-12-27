@@ -86,3 +86,60 @@
           (wasm-exhaustion () t))
         "2^32-1 elements traps instead of exhausting the heap"))
   (ok (= (expt 2 26) (wasm-backend-lisp:engine-max-array-length (engine))) "the default bound"))
+
+(deftest array-length-bound-in-initializers
+  "Constant expressions keep to :max-array-length as functions do (#59)."
+  (flet ((make (text)
+           (inst text :engine (engine :max-array-length 10)))
+         (exhausted-p (c)
+           (and (typep c 'wasm-exhaustion)
+                (wasm-trap-instance c)
+                (null (wasm-stop-call c))
+                (search "out of memory" (princ-to-string c)))))
+    (loop for (form . context) in
+          '(("(array.new_default $a (i32.const ~D))" . "(global (export `g`) (ref $a) ~A)")
+            ("(array.new $a (i32.const 7) (i32.const ~D))" . "(global (export `g`) (ref $a) ~A)")
+            ("(array.new_default $a (i32.const ~D))" . "(table 2 (ref $a) ~A)")
+            ("(array.new_default $a (i32.const ~D))" . "(elem (ref $a) (item ~A))"))
+          for template = (format nil "(module (type $a (array i32)) ~A)" (format nil context form))
+          do (ok (make (format nil template 10)) "at the limit")
+             (ok (exhausted-p (caught (make (format nil template 11)))) (format nil template 11))
+             (ok (exhausted-p (caught (make (format nil template -1)))) "2^32-1 elements"))
+    (testing "redefinition"
+      (let* ((i (make "(module (type $a (array i32))
+                         (func (export `len`) (param (ref $a)) (result i32) (array.len (local.get 0))))"))
+             (module (instance-module i)))
+        (dolist (form '("(array.new_default $a (i32.const 11))"
+                        "(array.new $a (i32.const 7) (i32.const 11))"))
+          (ok (access-error-p (redefine i (format nil "(func $x) (global $g (export `g`) (ref $a) ~A)" form))
+                              "out of memory"))
+          (ok (eq module (instance-module i)))
+          (ok (null (instance-extern i :func 1))))
+        (ok (consp (redefine i "(global $g (export `g`) (ref $a) (array.new_default $a (i32.const 10)))")))
+        (ok (equal '(10) (invoke i "len" (list (global-value (instance-export i "g"))))))))))
+
+(deftest live-type-redefinition
+  "A type keeps its shape while the instance lives, so code typed against a new
+one never reaches objects of the old layout (#22)."
+  (let* ((inst (checks-instance))
+         (module (instance-module inst))
+         (a (first (invoke inst "mka" '()))))
+    (setf (global-value (instance-export inst "g")) a)
+    (dolist (text '("(type $a (struct (field i32) (field i32) (field i32)))"
+                    "(type $a (struct (field i32)))"
+                    "(type $a (struct (field i32) (field i64)))"
+                    "(type $a (struct (field i32) (field (mut i32))))"
+                    "(type $a (array i32))"
+                    "(type $arr (array i8))"
+                    "(type $a (struct (field i32) (field i32) (field i32)))
+                     (func (export `get2`) (param (ref $a)) (result i32) (struct.get $a 2 (local.get 0)))"))
+      (ok (access-error-p (redefine inst text) "type of a live field cannot change") text)
+      (ok (eq module (instance-module inst)) "the module is unchanged"))
+    (ok (equal '(2) (invoke inst "get" (list a))) "the old object still reads")
+    (testing "the same shape, or a new type, is accepted"
+      (ok (consp (redefine inst "(type $a (struct (field $x i32) (field $y i32)))
+                                 (type $a3 (struct (field i32) (field i32) (field i32)))
+                                 (func (export `y`) (param (ref $a)) (result i32) (struct.get $a $y (local.get 0)))
+                                 (func (export `z`) (param (ref $a3)) (result i32) (struct.get $a3 2 (local.get 0)))")))
+      (ok (equal '(2) (invoke inst "y" (list a))))
+      (ok (value-error-p (invoke inst "z" (list a))) "an old object is not of the new type"))))

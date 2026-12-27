@@ -68,6 +68,23 @@ constants, extended constants (i32/i64 add, sub, mul) and the GC constructors."
                                         :index (make-idx n :name (data-name segment))))
     (replace data octets :start1 d)))
 
+(defun segment-elements (instance segment)
+  "The elements of element segment SEGMENT, evaluated."
+  (map 'simple-vector (lambda (item) (eval-const instance item)) (elem-items segment)))
+
+(defun apply-elem (instance segment n)
+  "Copy element segment N, SEGMENT, into its table when active; drop it unless passive."
+  (case (elem-mode segment)
+    (:active (init-table instance segment n)
+             (drop-segment instance :elem n))
+    (:declarative (drop-segment instance :elem n))))
+
+(defun apply-data (instance segment n)
+  "Copy data segment N, SEGMENT, into its memory and drop it when active."
+  (when (eq (data-mode segment) :active)
+    (init-memory instance segment n)
+    (drop-segment instance :data n)))
+
 (defmethod engine-instantiate ((engine lisp-engine) module externs)
   (let ((instance (make-instance 'lisp-instance :engine engine :module module))
         (elems (module-elems module))
@@ -103,26 +120,15 @@ constants, extended constants (i32/i64 add, sub, mul) and the GC constructors."
                                 (idx-n (export-index export)))))
                   (module-exports module)))
     (setf (instance-elems instance)
-          (map 'simple-vector
-               (lambda (segment)
-                 (map 'simple-vector (lambda (item) (eval-const instance item))
-                      (elem-items segment)))
-               elems)
+          (map 'simple-vector (lambda (segment) (segment-elements instance segment)) elems)
           (instance-datas instance)
           (map 'simple-vector (lambda (segment) (coerce (data-bytes segment) 'octets)) datas))
     (loop for segment in elems
           for n from 0
-          do (case (elem-mode segment)
-               (:active
-                (init-table instance segment n)
-                (drop-segment instance :elem n))
-               (:declarative
-                (drop-segment instance :elem n))))
+          do (apply-elem instance segment n))
     (loop for segment in datas
           for n from 0
-          when (eq (data-mode segment) :active)
-            do (init-memory instance segment n)
-               (drop-segment instance :data n))
+          do (apply-data instance segment n))
     (let ((start (module-start module)))
       (when start
         (call-function (aref (instance-funcs instance) (idx-n (start-func start))) '())))
